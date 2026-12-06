@@ -423,15 +423,16 @@ impl TtsEngine {
     }
 }
 
-/// Параметры Drama 3 из JSON опций: seed, max_new (21.5 к/с), top_k и температура.
+/// Параметры Drama 3 из JSON опций: seed, max_new (21.5 к/с), top_k, top_p и температура.
 fn drama_params(opts: &str) -> drama::Params {
     let v: serde_json::Value = serde_json::from_str(opts).unwrap_or_default();
     let seed = v.get("seed").and_then(|s| s.as_u64()).unwrap_or_else(|| uuid::Uuid::new_v4().as_u64_pair().0);
     let tokens = v.get("max_new_tokens").and_then(|t| t.as_u64()).unwrap_or(2048) as f64;
     let max_new = ((tokens * drama::FRAMES_PER_SECOND * 2.0 / (75.0 * 1.5)).ceil() as u32).clamp(64, 2048);
     let temperature = v.get("temperature").and_then(|t| t.as_f64()).map_or(0.80, |t| t.clamp(0.10, 1.50)) as f32;
+    let top_p = v.get("top_p").and_then(|p| p.as_f64()).map_or(0.90, |p| p.clamp(0.10, 1.00)) as f32;
     let top_k = v.get("top_k").and_then(|k| k.as_i64()).map(|k| k as i32).unwrap_or(4097);
-    drama::Params { temperature, top_k, seed, max_new, ..Default::default() }
+    drama::Params { temperature, top_k, top_p, seed, max_new }
 }
 
 /// Вычисляет эффективный текст референса для Drama 3.
@@ -442,6 +443,352 @@ pub fn drama_effective_ref_text<'a>(audio_only: bool, raw_ref_text: Option<&'a s
         "."
     } else {
         raw_ref_text.map(str::trim).filter(|t| !t.is_empty()).unwrap_or(".")
+    }
+}
+
+enum UnitSynthOutcome {
+    Ok {
+        samples: Vec<f32>,
+        sr: i32,
+        hard_retried: bool,
+        hard_retries: usize,
+    },
+    EngineStuck,
+    FallbackOriginal,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synth_chunks_once(
+    eng: &Arc<TtsEngine>,
+    chunks: &[String],
+    ref_wav: &Path,
+    synth_rt: Option<&str>,
+    base_opts: &str,
+    is_drama3: bool,
+    drama_temp: f64,
+    drama_seed: Option<u64>,
+    seed_base: u64,
+    attempt: usize,
+    tok_part: &str,
+    vc_to: Duration,
+    tts_cache: &Arc<Mutex<Option<(EngineKey, Arc<TtsEngine>)>>>,
+    fi: usize,
+    label: &str,
+    progress: &Progress,
+) -> Result<Option<(Vec<f32>, i32)>, ()> {
+    let mut audio_chunks: Vec<Vec<f32>> = Vec::with_capacity(chunks.len());
+    let mut out_sr = 24_000i32;
+    for (ci, chunk_text) in chunks.iter().enumerate() {
+        let chunk_opts = if is_drama3 && chunks.len() > 1 {
+            crate::voice_qc::drama_attempt_opts(
+                drama_temp,
+                drama_seed,
+                seed_base.wrapping_add(ci as u64),
+                attempt,
+                tok_part,
+                true,
+            )
+        } else {
+            base_opts.to_string()
+        };
+        match voice_clone_guarded(eng, chunk_text, &ref_wav.to_string_lossy(), synth_rt, &chunk_opts, vc_to) {
+            Ok((cs, csr)) => {
+                out_sr = csr;
+                audio_chunks.push(cs);
+            }
+            Err(e) if e.starts_with(ENGINE_STUCK) => {
+                emit(progress, "tts", &format!("⚠ {label} фраза #{}: {e} — пропуск", fi + 1));
+                *tts_cache.lock().unwrap() = None;
+                return Err(());
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(1000));
+                return Ok(None);
+            }
+        }
+    }
+    if audio_chunks.is_empty() {
+        return Ok(None);
+    }
+    let merged = if audio_chunks.len() == 1 {
+        audio_chunks.into_iter().next().unwrap()
+    } else {
+        crate::voice_qc::concat_drama_chunks(&audio_chunks, out_sr as u32, 70)
+    };
+    Ok(Some((merged, out_sr)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synth_unit_with_retries(
+    unit_text: &str,
+    unit_chars: usize,
+    expected_dur: f64,
+    fi: usize,
+    synth_counter: usize,
+    dirty_total: usize,
+    ref_wav: &PathBuf,
+    ref_text: Option<&str>,
+    alt_ref: Option<&(PathBuf, Option<String>)>,
+    proj: &Project,
+    paths: &RenderPaths,
+    audiocpp_srv: Option<&Arc<Mutex<AudiocppServer>>>,
+    engine: Option<&Arc<TtsEngine>>,
+    mut voice_qc: Option<&mut crate::voice_qc::VoiceQc>,
+    custom_temp: Option<f64>,
+    base_temp: f64,
+    base_ras_rep: &str,
+    spk_seed_base: u64,
+    speech_rate_on: bool,
+    rate_ratio: f64,
+    min_timeout_secs: u64,
+    max_tokens_opt: Option<u32>,
+    tok_part: &str,
+    progress: &Progress,
+) -> UnitSynthOutcome {
+    let is_drama3 = paths.tts_engine == "drama3";
+    let mut attempt = 0usize;
+    let mut hard_retried = false;
+    let mut hard_retries = 0usize;
+    let mut timbre_retry = false;
+    let mut force_alt = false;
+    let mut best_bad: Option<(Vec<f32>, i32, f64)> = None;
+    let mut best_voice: Option<(Vec<f32>, i32, f32, Option<crate::voice_qc::VoiceMismatch>)> = None;
+
+    loop {
+        let use_alt = alt_ref.is_some() && (force_alt || attempt >= 2);
+        let (rw, rt): (&PathBuf, Option<&str>) = if use_alt {
+            let (p, t) = alt_ref.unwrap();
+            (p, t.as_deref())
+        } else {
+            (ref_wav, ref_text)
+        };
+        let seed = spk_seed_base + attempt as u64;
+        let opts = if is_drama3 {
+            let d_temp = custom_temp.or(proj.audio.drama_temp).unwrap_or(0.80);
+            crate::voice_qc::drama_attempt_opts(
+                d_temp,
+                proj.audio.drama_seed,
+                seed,
+                attempt,
+                tok_part,
+                timbre_retry,
+            )
+        } else {
+            match attempt {
+                0 | 3 => format!(
+                    "{{\"temperature\":{base_temp:.2},\"top_p\":0.95,\"top_k\":50{tok_part},\"ras_win_len\":7{base_ras_rep},\"return_audio_in_tokens\":true,\"seed\":{seed}}}"
+                ),
+                1 => format!(
+                    "{{\"temperature\":{:.2},\"top_p\":0.95,\"top_k\":50{tok_part},\"ras_win_len\":7,\"ras_win_max_num_repeat\":1,\"return_audio_in_tokens\":true,\"seed\":{seed}}}",
+                    (base_temp * 0.85).clamp(0.08, 0.35)
+                ),
+                2 => format!(
+                    "{{\"temperature\":{:.2},\"top_p\":0.90,\"top_k\":50{tok_part},\"ras_win_len\":7,\"return_audio_in_tokens\":true,\"seed\":{seed}}}",
+                    (base_temp * 0.65).clamp(0.08, 0.25)
+                ),
+                _ => format!(
+                    "{{\"temperature\":{:.2},\"top_p\":0.90,\"top_k\":50{tok_part},\"ras_win_len\":7,\"ras_win_max_num_repeat\":1,\"return_audio_in_tokens\":true,\"seed\":{seed}}}",
+                    (base_temp * 0.75).clamp(0.08, 0.30)
+                ),
+            }
+        };
+        attempt += 1;
+        let vc_to = Duration::from_secs(((expected_dur * 8.0).ceil() as u64).max(min_timeout_secs));
+        let (samples, sr) = if let Some(srv_arc) = audiocpp_srv {
+            let srv = srv_arc.lock().unwrap();
+            let speed = if speech_rate_on && rate_ratio > 0.5 && rate_ratio < 2.0 {
+                Some(rate_ratio as f32)
+            } else {
+                None
+            };
+            let vr = if rw.is_file() { Some(rw.as_path()) } else { None };
+            let model_id = "higgs_audio_tts";
+            let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
+            let tts_text = build_tts_input(&paths.tts_engine, unit_text, prompt);
+            let speech_opts = build_speech_options(
+                &paths.tts_engine,
+                &proj.audio,
+                custom_temp,
+                attempt.saturating_sub(1) as u64,
+                max_tokens_opt,
+            );
+            match srv.client().speech_pcm(model_id, &tts_text, vr, rt, speed, Some(&speech_opts)) {
+                Ok((smp, r, _)) => (smp, r),
+                Err(e) => {
+                    hard_retried = true;
+                    hard_retries += 1;
+                    if attempt >= MAX_TTS_ATTEMPTS {
+                        if let Some((sm, r, _, _)) = best_voice.take() {
+                            emit(progress, "tts", &format!(
+                                "⚠ фраза #{}: сбой на повторе ({e}) — взят лучший предыдущий дубль",
+                                fi + 1
+                            ));
+                            return UnitSynthOutcome::Ok { samples: sm, sr: r, hard_retried, hard_retries };
+                        }
+                        if let Some((sm, r, rng)) = best_bad.take() {
+                            emit(progress, "tts", &format!(
+                                "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} сбоев синтеза ({e}) — взята сгенерированная озвучка (размах {rng:.0} дБ)",
+                                fi + 1
+                            ));
+                            return UnitSynthOutcome::Ok { samples: sm, sr: r, hard_retried, hard_retries };
+                        }
+                        emit(progress, "tts", &format!(
+                            "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} сбоев синтеза ({e}) — оставлена оригинальная реплика",
+                            fi + 1
+                        ));
+                        return UnitSynthOutcome::FallbackOriginal;
+                    }
+                    emit(progress, "tts", &format!(
+                        "озвучка фраз: {synth_counter} из {dirty_total} (фраза #{}) — {e} (попытка {}/{})",
+                        fi + 1, attempt + 1, MAX_TTS_ATTEMPTS
+                    ));
+                    std::thread::sleep(Duration::from_millis(1000));
+                    continue;
+                }
+            }
+        } else {
+            let eng = engine.expect("локальный TTS (не облако)");
+            let synth_rt = if is_drama3 {
+                Some(drama_effective_ref_text(proj.audio.drama_audio_only, rt))
+            } else {
+                rt
+            };
+            match voice_clone_guarded(eng, unit_text, &rw.to_string_lossy(), synth_rt, &opts, vc_to) {
+                Ok(v) => v,
+                Err(e) if e.starts_with(ENGINE_STUCK) => {
+                    emit(progress, "tts", &format!(
+                        "⚠ фраза #{}: {} — оставлена оригинальная реплика, синтез оставшихся фраз пропущен",
+                        fi + 1, e
+                    ));
+                    *paths.tts_cache.lock().unwrap() = None;
+                    return UnitSynthOutcome::EngineStuck;
+                }
+                Err(e) => {
+                    hard_retried = true;
+                    hard_retries += 1;
+                    if attempt >= MAX_TTS_ATTEMPTS {
+                        if let Some((sm, r, _, _)) = best_voice.take() {
+                            emit(progress, "tts", &format!(
+                                "⚠ фраза #{}: сбой на повторе ({e}) — взят лучший предыдущий дубль",
+                                fi + 1
+                            ));
+                            return UnitSynthOutcome::Ok { samples: sm, sr: r, hard_retried, hard_retries };
+                        }
+                        if let Some((sm, r, rng)) = best_bad.take() {
+                            emit(progress, "tts", &format!(
+                                "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} сбоев синтеза ({e}) — взята сгенерированная озвучка (размах {rng:.0} дБ)",
+                                fi + 1
+                            ));
+                            return UnitSynthOutcome::Ok { samples: sm, sr: r, hard_retried, hard_retries };
+                        }
+                        emit(progress, "tts", &format!(
+                            "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} сбоев/таймаутов синтеза ({e}) — оставлена оригинальная реплика",
+                            fi + 1
+                        ));
+                        return UnitSynthOutcome::FallbackOriginal;
+                    }
+                    emit(progress, "tts", &format!(
+                        "озвучка фраз: {synth_counter} из {dirty_total} (фраза #{}) — {e} (попытка {}/{})",
+                        fi + 1, attempt + 1, MAX_TTS_ATTEMPTS
+                    ));
+                    std::thread::sleep(Duration::from_millis(1000));
+                    continue;
+                }
+            }
+        };
+
+        if let Some(kind) = synth_defect(&samples, sr, unit_chars) {
+            let rng = hum_range_db(&samples, sr);
+            if best_bad.as_ref().map_or(true, |(_, _, b)| rng > *b) {
+                best_bad = Some((samples, sr, rng));
+            }
+            hard_retried = true;
+            hard_retries += 1;
+            timbre_retry = false;
+            if attempt >= MAX_TTS_ATTEMPTS {
+                if let Some((sm, r, _, _)) = best_voice.take() {
+                    emit(progress, "tts", &format!(
+                        "⚠ фраза #{}: дефект ({kind}) на последней попытке — взят лучший предыдущий дубль",
+                        fi + 1
+                    ));
+                    return UnitSynthOutcome::Ok { samples: sm, sr: r, hard_retried, hard_retries };
+                }
+                if let Some((sm, r, rng)) = best_bad.take() {
+                    emit(progress, "tts", &format!(
+                        "⚠ фраза #{}: все {MAX_TTS_ATTEMPTS} попыток с дефектом ({kind}) — взята сгенерированная озвучка (размах {rng:.0} дБ)",
+                        fi + 1
+                    ));
+                    return UnitSynthOutcome::Ok { samples: sm, sr: r, hard_retried, hard_retries };
+                }
+                emit(progress, "tts", &format!(
+                    "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} попыток без звука — подставлен оригинал",
+                    fi + 1
+                ));
+                return UnitSynthOutcome::FallbackOriginal;
+            }
+            let next_use_alt = alt_ref.is_some() && (force_alt || attempt >= 2);
+            let via = if next_use_alt { "альт-реф" } else { "temp-бамп" };
+            emit(progress, "tts", &format!(
+                "озвучка фраз: {synth_counter} из {dirty_total} (фраза #{}) — дефект ({kind}), регенерация ({via} {}/{})",
+                fi + 1, attempt + 1, MAX_TTS_ATTEMPTS
+            ));
+            continue;
+        }
+
+        if let Some(vqc) = voice_qc.as_deref_mut() {
+            let eval = vqc.evaluate_against(ref_wav, rw, &samples, sr as u32);
+            let rank = crate::voice_qc::voice_rank_score(&eval);
+            if best_voice.as_ref().map_or(true, |(_, _, br, _)| rank > *br) {
+                best_voice = Some((samples.clone(), sr, rank, eval.mismatch.clone()));
+            }
+            if let Some(mm) = eval.mismatch {
+                let reason = match mm {
+                    crate::voice_qc::VoiceMismatch::GenderFlip { ref_f0, synth_f0 } => {
+                        if alt_ref.is_some() {
+                            force_alt = true;
+                        }
+                        format!("смена пола F0: {ref_f0:.0}→{synth_f0:.0} Гц")
+                    }
+                    crate::voice_qc::VoiceMismatch::TimbreDrift { cos, threshold } => {
+                        match (eval.ref_f0, eval.synth_f0) {
+                            (Some(rf), Some(sf)) => format!(
+                                "дрейф тембра cos={cos:.2} < {threshold:.2}, F0: {rf:.0}→{sf:.0} Гц"
+                            ),
+                            _ => format!("дрейф тембра cos={cos:.2} < {threshold:.2}"),
+                        }
+                    }
+                };
+                if attempt >= MAX_TTS_ATTEMPTS {
+                    let (sm, r, _, _) = best_voice.take().unwrap();
+                    emit(progress, "tts", &format!(
+                        "⚠ фраза #{}: Voice QC ({reason}) — взят лучший дубль из {MAX_TTS_ATTEMPTS} попыток",
+                        fi + 1
+                    ));
+                    return UnitSynthOutcome::Ok { samples: sm, sr: r, hard_retried, hard_retries };
+                }
+                timbre_retry = true;
+                let next_use_alt = alt_ref.is_some() && (force_alt || attempt >= 2);
+                let via = if next_use_alt {
+                    "альт-якорь"
+                } else if is_drama3 {
+                    "понижение temp/top_p"
+                } else {
+                    "смена сида/temp"
+                };
+                emit(progress, "tts", &format!(
+                    "озвучка фраз: {synth_counter} из {dirty_total} (фраза #{}) — Voice QC ({reason}), регенерация ({via} {}/{})",
+                    fi + 1, attempt + 1, MAX_TTS_ATTEMPTS
+                ));
+                continue;
+            }
+        }
+
+        return UnitSynthOutcome::Ok {
+            samples,
+            sr,
+            hard_retried,
+            hard_retries,
+        };
     }
 }
 
@@ -1023,8 +1370,10 @@ fn build_dub(
         audio_hq.clone()
     };
 
-    // ref_vocals16 -> mono 16k (референсы клона). Для клонирования нужен максимально ЧИСТЫЙ вокал,
-    // иначе нейросеть захватит шумы и музыку из фона.
+    // ref_vocals16 -> mono 16k (Higgs / ASR / WeSpeaker). Для Drama 3 дополнительно держим 44.1 кГц моно,
+    // чтобы не резать спектр кодека DAC выше 8 кГц.
+    let is_drama3 = paths.tts_engine == "drama3";
+    let ref_sr: u32 = if is_drama3 { 44_100 } else { 16_000 };
     let vocals16 = wd.join("ref_vocals16.wav");
     let clean16 = wd.join("vocals16_clean.wav"); // from analyze.rs
 
@@ -1035,6 +1384,16 @@ fn build_dub(
     } else {
         media::to_16k_mono(&vocals, &vocals16)?;
     }
+
+    let vocals_ref = if is_drama3 {
+        let v44 = wd.join("ref_vocals44.wav");
+        if !v44.is_file() {
+            media::to_mono_sr(&vocals, &v44, 44_100)?;
+        }
+        v44
+    } else {
+        vocals16.clone()
+    };
 
     // 3) Подсчёт сегментов к синтезу. Кэш: seg_XXX.wav; если все сегменты уже в кэше и не dirty
     // (например, при экспорте готового проекта или пересведении) — мы ПОЛНОСТЬЮ пропускаем
@@ -1096,14 +1455,14 @@ fn build_dub(
             if let Some(src) = cast_files.get(&key) {
                 let out = wd.join(format!("ref_cast_{i}.wav"));
                 let trimmed = if smart_ref_on {
-                    media::trim_smart_ref(src, &out, 0.0, paths.ref_secs).is_ok()
+                    media::trim_smart_ref_sr(src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                 } else {
-                    media::trim(src, &out, 0.0, paths.ref_secs, 16_000).is_ok()
+                    media::trim(src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                 };
                 if trimmed && out.is_file() {
                     if smart_ref_on {
-                        let _ = media::clean_and_align_reference_wav(&out);
-                    } else {
+                        let _ = media::clean_and_align_reference_wav_sr(&out, ref_sr);
+                    } else if !is_drama3 {
                         let _ = media::align_wav_to_codec_frames(&out);
                     }
                     map.insert(spk.clone(), out);
@@ -1142,14 +1501,14 @@ fn build_dub(
                     // реф КАПИТСЯ до paths.ref_secs (дефолт 12с; на слабой RAM юзер уменьшает в настройках —
                     // длинный реф раздувает prefill-граф Higgs -> OOM на 32ГБ).
                     let trimmed = if smart_ref_on {
-                        media::trim_smart_ref(&src, &out, 0.0, paths.ref_secs).is_ok()
+                        media::trim_smart_ref_sr(&src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                     } else {
-                        media::trim(&src, &out, 0.0, paths.ref_secs, 16_000).is_ok()
+                        media::trim(&src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                     };
                     if trimmed && out.is_file() {
                         if smart_ref_on {
-                            let _ = media::clean_and_align_reference_wav(&out);
-                        } else {
+                            let _ = media::clean_and_align_reference_wav_sr(&out, ref_sr);
+                        } else if !is_drama3 {
                             let _ = media::align_wav_to_codec_frames(&out);
                         }
                         map.insert(spk.clone(), out);
@@ -1191,8 +1550,26 @@ fn build_dub(
             .into_iter()
             .collect();
 
-        let ((mut cached_refs, mut cached_texts, mut cached_alts), missing_speakers) =
+        let ((mut cached_refs, mut cached_texts, mut cached_alts), mut missing_speakers) =
             load_cached_speaker_refs(wd, &needed_speakers);
+
+        if is_drama3 {
+            let stale: Vec<String> = cached_refs
+                .iter()
+                .filter_map(|(spk, p)| match crate::wavio::read_mono_f32(p) {
+                    Ok((_, sr)) if sr == 44_100 => None,
+                    _ => Some(spk.clone()),
+                })
+                .collect();
+            for spk in stale {
+                cached_refs.remove(&spk);
+                cached_texts.remove(&spk);
+                cached_alts.remove(&spk);
+                if !missing_speakers.contains(&spk) {
+                    missing_speakers.push(spk);
+                }
+            }
+        }
 
         if missing_speakers.is_empty() {
             emit(progress, "tts", "Референсы голосов спикеров загружены из кэша (ASR-сверка пропущена)");
@@ -1209,7 +1586,7 @@ fn build_dub(
                 .collect();
             let mut asr = crate::models::build_engine(&paths.asr);
             let (new_refs, new_texts, new_alts) =
-                build_speaker_refs(&segs_for_missing, &vocals16, wd, paths.ref_secs, smart_ref_on, asr.as_mut(), progress)?;
+                build_speaker_refs(&segs_for_missing, &vocals_ref, ref_sr, wd, paths.ref_secs, smart_ref_on, asr.as_mut(), progress)?;
             for (k, v) in new_refs {
                 cached_refs.insert(k, v);
             }
@@ -1351,11 +1728,11 @@ fn build_dub(
         };
 
         let out = wd.join(format!("emoref_{sid}.wav"));
-        match media::trim(&vocals16, &out, raw_start, raw_end.max(raw_start + 0.05), 16_000) {
+        match media::trim(&vocals_ref, &out, raw_start, raw_end.max(raw_start + 0.05), ref_sr) {
             Ok(()) => {
                 if emo_ref_clean {
-                    let _ = media::clean_and_align_reference_wav(&out);
-                } else {
+                    let _ = media::clean_and_align_reference_wav_sr(&out, ref_sr);
+                } else if !is_drama3 {
                     let _ = media::align_wav_to_codec_frames(&out);
                 }
                 Some((out, ref_text))
@@ -1757,6 +2134,44 @@ fn build_dub(
     let mut synth_counter = 0usize;
     let mut engine_dead = false; // движок завис в DLL (ENGINE_STUCK) — больше не трогаем, остаток на оригинале
     let mut custom_ref_cache: std::collections::HashMap<String, (PathBuf, Option<String>)> = std::collections::HashMap::new();
+    let qc_voice_on = crate::models::qc_voice_enabled(&paths.models_root);
+    let qc_voice_timbre_on = qc_voice_on && crate::models::qc_voice_timbre_enabled(&paths.models_root);
+    let mut voice_qc: Option<crate::voice_qc::VoiceQc> = if dirty_count > 0 && !cloud_tts_on && (qc_voice_on || is_drama3) {
+        let mut qc = crate::voice_qc::VoiceQc::load(&paths.models_root);
+        qc.set_check_timbre(qc_voice_timbre_on);
+        if qc_voice_on {
+            if qc_voice_timbre_on && qc.has_embedder() {
+                emit(progress, "tts", "Voice QC: активна проверка тембра (WeSpeaker) и пола (F0)");
+            } else {
+                emit(progress, "tts", "Voice QC: активна проверка пола (F0)");
+            }
+        } else {
+            emit(progress, "tts", "Voice QC: отключён в настройках");
+        }
+        Some(qc)
+    } else {
+        None
+    };
+    let anchor_pool = if is_drama3 && dirty_count > 0 && !cloud_tts_on {
+        if let Some(ref mut vqc) = voice_qc {
+            let pool = crate::voice_qc::VoiceAnchorPool::build(
+                &segs,
+                &vocals_ref,
+                wd,
+                paths.ref_secs,
+                smart_ref_on,
+                vqc,
+            );
+            if !pool.is_empty() {
+                emit(progress, "tts", &format!("Drama 3: собран пул из {} длинных 44.1кГц якорей голосов", pool.len()));
+            }
+            pool
+        } else {
+            crate::voice_qc::VoiceAnchorPool::default()
+        }
+    } else {
+        crate::voice_qc::VoiceAnchorPool::default()
+    };
     for &(fi, s) in segs.iter() {
         if paths.is_cancelled() {
             emit(progress, "tts", "⏹ Озвучка приостановлена пользователем");
@@ -1828,11 +2243,11 @@ fn build_dub(
                         // Озвученная русская фраза найдена — берём готовый русский голос!
                         let dur = media::duration(dwav).unwrap_or(0.0);
                         let trim_end = if dur > 0.0 { dur.min(cap) } else { cap };
-                        let trim_ok = media::trim(dwav, &out, 0.0, trim_end, 16_000).is_ok();
+                        let trim_ok = media::trim(dwav, &out, 0.0, trim_end, ref_sr).is_ok();
                         if trim_ok && out.is_file() {
                             if smart_ref_on {
-                                let _ = media::clean_and_align_reference_wav(&out);
-                            } else {
+                                let _ = media::clean_and_align_reference_wav_sr(&out, ref_sr);
+                            } else if !is_drama3 {
                                 let _ = media::align_wav_to_codec_frames(&out);
                             }
                             // Для донора передаём только акустику без текста (Audio-Only In-Context Prompting).
@@ -1846,14 +2261,14 @@ fn build_dub(
                         // Фраза-донор ещё не озвучена на русском: фоллбэк на вокал оригинала
                         let end = ds.end.min(ds.start + cap);
                         let trim_ok = if smart_ref_on && (ds.end - ds.start > cap + 0.1) {
-                            media::trim_smart_ref(&vocals16, &out, ds.start, cap).is_ok()
+                            media::trim_smart_ref_sr(&vocals_ref, &out, ds.start, cap, ref_sr).is_ok()
                         } else {
-                            media::trim(&vocals16, &out, ds.start, end.max(ds.start + 0.05), 16_000).is_ok()
+                            media::trim(&vocals_ref, &out, ds.start, end.max(ds.start + 0.05), ref_sr).is_ok()
                         };
                         if trim_ok && out.is_file() {
                             if smart_ref_on {
-                                let _ = media::clean_and_align_reference_wav(&out);
-                            } else {
+                                let _ = media::clean_and_align_reference_wav_sr(&out, ref_sr);
+                            } else if !is_drama3 {
                                 let _ = media::align_wav_to_codec_frames(&out);
                             }
                             Some((out, None))
@@ -1882,15 +2297,15 @@ fn build_dub(
                     let _ = std::fs::copy(&vf, &temp_in);
                     let in_p = if temp_in.is_file() { &temp_in } else { &vf };
                     let trim_ok = if smart_ref_on {
-                        media::trim_smart_ref(in_p, &out, 0.0, paths.ref_secs).is_ok()
+                        media::trim_smart_ref_sr(in_p, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                     } else {
-                        media::trim(in_p, &out, 0.0, paths.ref_secs, 16_000).is_ok()
+                        media::trim(in_p, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                     };
                     let _ = std::fs::remove_file(&temp_in);
                     if trim_ok && out.is_file() {
                         if smart_ref_on {
-                            let _ = media::clean_and_align_reference_wav(&out);
-                        } else {
+                            let _ = media::clean_and_align_reference_wav_sr(&out, ref_sr);
+                        } else if !is_drama3 {
                             let _ = media::align_wav_to_codec_frames(&out);
                         }
                         // Если включена умная нарезка, получаем точный текст среза через ASR,
@@ -1928,13 +2343,26 @@ fn build_dub(
             None
         };
 
-        // Реф: если задан custom_ref -> используем его; иначе пробуем эмоц-реф, затем identity-реф
-        let emo_ref = if custom_ref.is_some() { None } else { emo_ref_of(s, &sid) };
+        // Реф: если задан custom_ref -> используем его; иначе пробуем эмоц-реф,
+        // затем для Drama 3 (если эмоц-реф отклонён) -> акустический якорь из пула, затем identity-реф
+        let has_custom_ref = custom_ref.is_some();
+        let emo_ref = if has_custom_ref { None } else { emo_ref_of(s, &sid) };
         let (ref_wav, ref_text): (PathBuf, Option<String>) = if let Some(cr) = custom_ref {
             cr
         } else if let Some((er, et)) = emo_ref {
             eprintln!("[Emo-Ref] Фраза #{fi}: применён эмо-реф сцены ({})", er.display());
             (er, et)
+        } else if is_drama3 && !use_pack && !anchor_pool.is_empty() {
+            if let Some(ref mut vqc) = voice_qc {
+                if let Some((ap, at, sim)) = anchor_pool.best_match_for_segment(&vocals_ref, s.start, s.end, s.speaker.as_deref(), wd, vqc) {
+                    eprintln!("[Anchor-Pool] Фраза #{fi}: подобран 44.1кГц якорь (sim={sim:.2}, {})", ap.display());
+                    (ap, at)
+                } else {
+                    (ref_of(s), reftext_of(s))
+                }
+            } else {
+                (ref_of(s), reftext_of(s))
+            }
         } else {
             (ref_of(s), reftext_of(s))
         };
@@ -2007,10 +2435,23 @@ fn build_dub(
             // temperature (0.9→1.2) — выше рандом сэмплинга → выход из вырожденного гула; seed добавляем
             // бонусом. Первая попытка — пустой opts = дефолт движка (питон-паритет).
             let spk_key = s.speaker.clone().unwrap_or_else(|| "0".into());
-            let alt = alt_refs.get(&spk_key);
+            let seg_alt: Option<(PathBuf, Option<String>)> = if has_custom_ref {
+                None
+            } else if is_drama3 && !anchor_pool.is_empty() {
+                if let Some(ref mut vqc) = voice_qc {
+                    let sig = vqc.signature_for(&ref_wav);
+                    anchor_pool
+                        .best_match_for(&sig, s.speaker.as_deref(), Some(&ref_wav))
+                        .map(|(p, t, _)| (p.clone(), t.map(str::to_string)))
+                        .or_else(|| alt_refs.get(&spk_key).cloned())
+                } else {
+                    alt_refs.get(&spk_key).cloned()
+                }
+            } else {
+                alt_refs.get(&spk_key).cloned()
+            };
             let expected_dur = (s.end - s.start).max(0.6);
-            let tok_part = tok_json(expected_dur);
-            
+
             // Динамическая адаптация темпа (Speech Rate): если текст плотный (>14 знаков/сек), понижаем
             // температуру и зажимаем повторы, выговаривая текст собранно; если редкий — повышаем.
             let rate_ratio = if speech_rate_on && expected_dur > 0.1 && tgt_chars > 0 {
@@ -2050,183 +2491,90 @@ fn build_dub(
             };
             let base_ras_rep = if rate_ratio > 1.12 { ",\"ras_win_max_num_repeat\":1" } else { "" };
 
-            let mut attempt = 0usize;
+            // Для длинных многопредложных реплик Drama 3 бьём текст по предложениям,
+            // чтобы Gated DeltaNet не терял тембр и Voice QC проверял каждое предложение отдельно.
+            let synth_units: Vec<String> = if is_drama3 {
+                let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
+                let formatted = build_tts_input("drama3", tgt, prompt);
+                crate::voice_qc::split_drama_chunks(&formatted, 200)
+            } else {
+                vec![tgt.to_string()]
+            };
+            if synth_units.len() > 1 {
+                emit(progress, "tts", &format!(
+                    "Drama 3: фраза #{} разбита на {} чанков по предложениям",
+                    fi + 1, synth_units.len()
+                ));
+            }
+
             let mut retried = false;
-            // Лучшая из ДЕФЕКТНЫХ попыток (по размаху) — на случай полного провала лестницы.
-            let mut best_bad: Option<(Vec<f32>, i32, f64)> = None;
-            let (samples, sr) = loop {
-                // Лестница (ENGINES_FINDINGS §1.3/1.8: на КВАНТЕ temperature ВНИЗ 0.3→0.1, НЕ вверх;
-                // офиц. voice-clone примеры = 0.3): 0 — temp base + кап + RAS7; 1 — жёстче RAS (repeat=1),
-                // temp пониже, seed; 2 — temp минимальный, top_p 0.9, seed; 3-4 — АЛЬТ-РЕФ спикера.
-                let use_alt = attempt >= 3 && alt.is_some();
-                let (rw, rt): (&PathBuf, Option<&str>) = if use_alt {
-                    let (p, t) = alt.unwrap();
-                    (p, t.as_deref())
+            let mut chunk_audios: Vec<Vec<f32>> = Vec::with_capacity(synth_units.len());
+            let mut chunk_sr = 24_000i32;
+
+            for unit_text in &synth_units {
+                let unit_chars = count_speech_chars(unit_text);
+                let unit_dur = if synth_units.len() == 1 {
+                    expected_dur
                 } else {
-                    (&ref_wav, ref_text.as_deref())
+                    (expected_dur * (unit_chars.max(1) as f64 / tgt_chars.max(1) as f64)).max(0.8)
                 };
-                let seed = spk_seed_base + attempt as u64;
-                let opts = if paths.tts_engine == "drama3" {
-                    let d_temp = custom_temp.or(proj.audio.drama_temp).unwrap_or(0.80);
-                    let eff_d_temp = if attempt == 0 {
-                        d_temp.clamp(0.10, 1.50)
-                    } else {
-                        (d_temp * (1.0 + 0.05 * (attempt as f64).min(4.0))).clamp(0.10, 1.50)
-                    };
-                    let d_seed = proj.audio.drama_seed.map(|s| s.wrapping_add(attempt as u64)).unwrap_or(seed);
-                    format!("{{\"temperature\":{eff_d_temp:.2},\"top_k\":4097{tok_part},\"seed\":{d_seed}}}")
-                } else {
-                    match attempt {
-                        0 | 3 => format!(
-                            "{{\"temperature\":{base_temp:.2},\"top_p\":0.95,\"top_k\":50{tok_part},\"ras_win_len\":7{base_ras_rep},\"return_audio_in_tokens\":true,\"seed\":{seed}}}"
-                        ),
-                        1 => format!(
-                            "{{\"temperature\":{:.2},\"top_p\":0.95,\"top_k\":50{tok_part},\"ras_win_len\":7,\"ras_win_max_num_repeat\":1,\"return_audio_in_tokens\":true,\"seed\":{seed}}}",
-                            (base_temp * 0.85).clamp(0.08, 0.35)
-                        ),
-                        2 => format!(
-                            "{{\"temperature\":{:.2},\"top_p\":0.90,\"top_k\":50{tok_part},\"ras_win_len\":7,\"return_audio_in_tokens\":true,\"seed\":{seed}}}",
-                            (base_temp * 0.65).clamp(0.08, 0.25)
-                        ),
-                        _ => format!(
-                            "{{\"temperature\":{:.2},\"top_p\":0.90,\"top_k\":50{tok_part},\"ras_win_len\":7,\"ras_win_max_num_repeat\":1,\"return_audio_in_tokens\":true,\"seed\":{seed}}}",
-                            (base_temp * 0.75).clamp(0.08, 0.30)
-                        ),
-                    }
-                };
-                attempt += 1;
-                // Таймаут ~8× длины слота (флор min_timeout_secs): нормальный синтез быстрее реалтайма, зависание —
-                // минуты, так что порог чисто разделяет. Ошибка/таймаут -> как дефект (ретрай стохастику
-                // обычно лечит); исчерпали попытки -> ОРИГИНАЛ (сегмент дороже потерять, чем зависший рендер).
-                let vc_to = Duration::from_secs((((s.end - s.start) * 8.0).ceil() as u64).max(min_timeout_secs));
-                let (samples, sr) = if let Some(ref srv_arc) = audiocpp_srv {
-                    let srv = srv_arc.lock().unwrap();
-                    let speed = if speech_rate_on && rate_ratio > 0.5 && rate_ratio < 2.0 {
-                        Some(rate_ratio as f32)
-                    } else {
-                        None
-                    };
-                    let vr = if rw.is_file() { Some(rw.as_path()) } else { None };
-                    let model_id = "higgs_audio_tts";
-                    let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
-                    let tts_text = build_tts_input(&paths.tts_engine, tgt, prompt);
-                    let speech_opts = build_speech_options(&paths.tts_engine, &proj.audio, custom_temp, attempt.saturating_sub(1) as u64, calc_max_tokens(expected_dur));
-                    match srv.client().speech_pcm(model_id, &tts_text, vr, rt, speed, Some(&speech_opts)) {
-                        Ok((smp, r, _)) => (smp, r),
-                        Err(e) => {
+                let unit_tok_part = tok_json(unit_dur);
+                let unit_max_tok = calc_max_tokens(unit_dur);
+                match synth_unit_with_retries(
+                    unit_text,
+                    unit_chars,
+                    unit_dur,
+                    fi,
+                    synth_counter,
+                    dirty_total,
+                    &ref_wav,
+                    ref_text.as_deref(),
+                    seg_alt.as_ref(),
+                    proj,
+                    paths,
+                    audiocpp_srv.as_ref(),
+                    engine.as_ref(),
+                    if qc_voice_on { voice_qc.as_mut() } else { None },
+                    custom_temp,
+                    base_temp,
+                    base_ras_rep,
+                    spk_seed_base,
+                    speech_rate_on,
+                    rate_ratio,
+                    min_timeout_secs,
+                    unit_max_tok,
+                    &unit_tok_part,
+                    progress,
+                ) {
+                    UnitSynthOutcome::Ok { samples, sr, hard_retried, hard_retries } => {
+                        if hard_retried {
                             retried = true;
-                            total_retries += 1;
-                            if attempt >= MAX_TTS_ATTEMPTS {
-                                if let Some((sm, r, rng)) = best_bad.take() {
-                                    emit(progress, "tts", &format!(
-                                        "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} сбоев синтеза ({e}) — взята сгенерированная озвучка (размах {rng:.0} дБ)",
-                                        fi + 1
-                                    ));
-                                    break (sm, r);
-                                } else {
-                                    media::trim(&vocals, &raw, s.start, s.end, 24_000)?;
-                                    kept_original = true;
-                                    emit(progress, "tts", &format!(
-                                        "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} сбоев синтеза ({e}) — оставлена оригинальная реплика",
-                                        fi + 1
-                                    ));
-                                    break (Vec::new(), 24_000);
-                                }
-                            }
-                            emit(progress, "tts", &format!("озвучка фраз: {synth_counter} из {dirty_total} (фраза #{}) — {e} (попытка {}/{})", fi + 1, attempt + 1, MAX_TTS_ATTEMPTS));
-                            std::thread::sleep(Duration::from_millis(1000));
-                            continue;
+                            total_retries += hard_retries;
                         }
+                        chunk_sr = sr;
+                        chunk_audios.push(samples);
                     }
-                } else {
-                    let eng = engine.as_ref().expect("локальный TTS (не облако)");
-                    let drama_text;
-                    let synth_input = if paths.tts_engine == "drama3" {
-                        let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
-                        drama_text = build_tts_input("drama3", tgt, prompt);
-                        &drama_text
-                    } else {
-                        tgt
-                    };
-                    let synth_rt = if paths.tts_engine == "drama3" {
-                        Some(drama_effective_ref_text(proj.audio.drama_audio_only, rt))
-                    } else {
-                        rt
-                    };
-                    match voice_clone_guarded(eng, synth_input, &rw.to_string_lossy(), synth_rt, &opts, vc_to) {
-                        Ok(v) => v,
-                        Err(e) if e.starts_with(ENGINE_STUCK) => {
-                            emit(progress, "tts", &format!(
-                                "⚠ фраза #{}: {} — оставлена оригинальная реплика, синтез оставшихся фраз пропущен",
-                                fi + 1, e
-                            ));
-                            *paths.tts_cache.lock().unwrap() = None;
-                            engine_dead = true;
-                            media::trim(&vocals, &raw, s.start, s.end, 24_000)?;
-                            kept_original = true;
-                            break (Vec::new(), 24_000);
-                        }
-                        Err(e) => {
-                            retried = true;
-                            total_retries += 1;
-                            if attempt >= MAX_TTS_ATTEMPTS {
-                                if let Some((sm, r, rng)) = best_bad.take() {
-                                    emit(progress, "tts", &format!(
-                                        "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} сбоев синтеза ({e}) — взята сгенерированная озвучка (размах {rng:.0} дБ)",
-                                        fi + 1
-                                    ));
-                                    break (sm, r);
-                                } else {
-                                    media::trim(&vocals, &raw, s.start, s.end, 24_000)?;
-                                    kept_original = true;
-                                    emit(progress, "tts", &format!(
-                                        "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} сбоев/таймаутов синтеза ({e}) — оставлена оригинальная реплика",
-                                        fi + 1
-                                    ));
-                                    break (Vec::new(), 24_000);
-                                }
-                            }
-                            emit(progress, "tts", &format!("озвучка фраз: {synth_counter} из {dirty_total} (фраза #{}) — {e} (попытка {}/{})", fi + 1, attempt + 1, MAX_TTS_ATTEMPTS));
-                            std::thread::sleep(Duration::from_millis(1000));
-                            continue;
-                        }
+                    UnitSynthOutcome::EngineStuck => {
+                        engine_dead = true;
+                        media::trim(&vocals, &raw, s.start, s.end, 24_000)?;
+                        kept_original = true;
+                        break;
                     }
-                };
-                match synth_defect(&samples, sr, tgt_chars) {
-                    None => break (samples, sr), // дефектов не видно — берём
-                    Some(kind) => {
-                        let rng = hum_range_db(&samples, sr);
-                        if best_bad.as_ref().map_or(true, |(_, _, b)| rng > *b) {
-                            best_bad = Some((samples, sr, rng));
-                        }
-                        if attempt >= MAX_TTS_ATTEMPTS {
-                            // Всегда используем сгенерированный TTS-звук (даже для коротких фраз / выкриков / хоров),
-                            // избегая сброса на оригинальный вокал.
-                            if let Some((sm, r, rng)) = best_bad.take() {
-                                emit(progress, "tts", &format!(
-                                    "⚠ фраза #{}: все {MAX_TTS_ATTEMPTS} попыток с дефектом ({kind}) — взята сгенерированная озвучка (размах {rng:.0} дБ)",
-                                    fi + 1
-                                ));
-                                break (sm, r);
-                            } else {
-                                media::trim(&vocals, &raw, s.start, s.end, 24_000)?;
-                                kept_original = true;
-                                emit(progress, "tts", &format!(
-                                    "⚠ фраза #{}: {MAX_TTS_ATTEMPTS} попыток без звука — подставлен оригинал",
-                                    fi + 1
-                                ));
-                                break (Vec::new(), sr);
-                            }
-                        }
-                        retried = true;
-                        total_retries += 1;
-                        let via = if attempt >= 3 { "альт-реф" } else { "temp-бамп" };
-                        emit(progress, "tts", &format!("озвучка фраз: {synth_counter} из {dirty_total} (фраза #{}) — дефект ({kind}), регенерация ({via} {}/{})", fi + 1, attempt + 1, MAX_TTS_ATTEMPTS));
+                    UnitSynthOutcome::FallbackOriginal => {
+                        media::trim(&vocals, &raw, s.start, s.end, 24_000)?;
+                        kept_original = true;
+                        break;
                     }
                 }
-            };
+            }
+
             if !kept_original {
-                let wav = AudiocppEngine::encode_wav(&samples, sr, 1);
+                let samples = if chunk_audios.len() == 1 {
+                    chunk_audios.into_iter().next().unwrap()
+                } else {
+                    crate::voice_qc::concat_drama_chunks(&chunk_audios, chunk_sr as u32, 70)
+                };
+                let wav = AudiocppEngine::encode_wav(&samples, chunk_sr, 1);
                 std::fs::write(&raw, &wav).map_err(|e| format!("запись seg_{sid}: {e}"))?;
                 checkpoint_segment(wd, &s.id, &cur_ckpt);
             }
@@ -2283,13 +2631,21 @@ fn build_dub(
             let tgt = s.tgt_text.trim();
             let mut best_path = raw.clone();
             let mut best_score = (raw_dur - target).abs();
-
-            // Проверяем относительную погрешность первого дубля: delta = |dur - target| / target
             let delta = if target > 0.0 { best_score / target } else { 0.0 };
-            let take1_ok = if delta <= 0.10 && raw_dur > 0.0 {
-                // Первый дубль уложился в 10% от слота — проверяем на отсутствие дефектов синтеза
+
+            let mut best_voice_ok = true;
+            let mut best_voice_rank = 0.5_f32;
+            let take1_ok = if raw_dur > 0.0 {
                 if let Ok((samples, sr)) = crate::wavio::read_mono_f32(&raw) {
-                    synth_defect(&samples, sr as i32, count_speech_chars(tgt)).is_none()
+                    let defect_ok = synth_defect(&samples, sr as i32, count_speech_chars(tgt)).is_none();
+                    if qc_voice_on {
+                        if let Some(ref mut vqc) = voice_qc {
+                            let ev = vqc.evaluate_against(&ref_wav, &ref_wav, &samples, sr as u32);
+                            best_voice_ok = ev.mismatch.is_none();
+                            best_voice_rank = crate::voice_qc::voice_rank_score(&ev);
+                        }
+                    }
+                    delta <= 0.10 && defect_ok && best_voice_ok
                 } else {
                     false
                 }
@@ -2310,6 +2666,13 @@ fn build_dub(
                 let ref_text_mt = ref_text.clone();
                 let expected_dur = (s.end - s.start).max(0.6);
                 let tok_part_mt = tok_json(expected_dur);
+                let mt_chunks: Vec<String> = if is_drama3 {
+                    let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
+                    let formatted = build_tts_input("drama3", tgt, prompt);
+                    crate::voice_qc::split_drama_chunks(&formatted, 200)
+                } else {
+                    vec![tgt.to_string()]
+                };
                 for take_i in 1..=2u64 {
                     let take_path = wd.join(format!("seg_{sid}_take{take_i}.wav"));
                     let seed = spk_seed_base + take_i * 100 + 77;
@@ -2318,11 +2681,16 @@ fn build_dub(
                     } else {
                         if take_i == 1 { 0.25 } else { 0.35 }
                     };
-                    let opts = if paths.tts_engine == "drama3" {
+                    let opts = if is_drama3 {
                         let d_temp = custom_temp.or(proj.audio.drama_temp).unwrap_or(0.80);
-                        let eff_temp = if take_i == 1 { (d_temp * 0.95).clamp(0.10, 1.50) } else { (d_temp * 1.05).clamp(0.10, 1.50) };
-                        let d_seed = proj.audio.drama_seed.map(|s| s.wrapping_add(take_i * 100 + 77)).unwrap_or(seed);
-                        format!("{{\"temperature\":{eff_temp:.2},\"top_k\":4097{tok_part_mt},\"seed\":{d_seed}}}")
+                        crate::voice_qc::drama_attempt_opts(
+                            d_temp,
+                            proj.audio.drama_seed,
+                            seed,
+                            take_i as usize,
+                            &tok_part_mt,
+                            true,
+                        )
                     } else {
                         format!(
                             "{{\"temperature\":{temp:.2},\"top_p\":0.95,\"top_k\":50{tok_part_mt},\"ras_win_len\":7,\"return_audio_in_tokens\":true,\"seed\":{seed}}}"
@@ -2344,44 +2712,63 @@ fn build_dub(
                         }
                     } else {
                         let eng = engine.as_ref().unwrap();
-                        let drama_text;
-                        let synth_input = if paths.tts_engine == "drama3" {
-                            let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
-                            drama_text = build_tts_input("drama3", tgt, prompt);
-                            &drama_text
-                        } else {
-                            tgt
-                        };
-                        let synth_rt = if paths.tts_engine == "drama3" {
+                        let synth_rt = if is_drama3 {
                             Some(drama_effective_ref_text(proj.audio.drama_audio_only, rt_mt))
                         } else {
                             rt_mt
                         };
-                        match voice_clone_guarded(eng, synth_input, &ref_wav_mt.to_string_lossy(), synth_rt, &opts, vc_to) {
-                            Ok(v) => v,
-                            Err(e) if e.starts_with(ENGINE_STUCK) => {
-                                emit(progress, "tts", &format!(
-                                    "⚠ фраза #{}: multi-take — {e}, пропуск доп. дублей",
-                                    fi + 1
-                                ));
-                                *paths.tts_cache.lock().unwrap() = None;
+                        let d_temp = custom_temp.or(proj.audio.drama_temp).unwrap_or(0.80);
+                        match synth_chunks_once(
+                            eng,
+                            &mt_chunks,
+                            &ref_wav_mt,
+                            synth_rt,
+                            &opts,
+                            is_drama3,
+                            d_temp,
+                            proj.audio.drama_seed,
+                            seed,
+                            take_i as usize,
+                            &tok_part_mt,
+                            vc_to,
+                            &paths.tts_cache,
+                            fi,
+                            "multi-take",
+                            progress,
+                        ) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => continue,
+                            Err(()) => {
                                 engine_dead = true;
-                                break; // первый дубль (raw) уже на диске
-                            }
-                            Err(_) => {
-                                std::thread::sleep(Duration::from_millis(1000));
-                                continue;
+                                break;
                             }
                         }
                     };
                     if synth_defect(&samples, sr, count_speech_chars(tgt)).is_none() {
+                        let (take_voice_ok, take_voice_rank) = if qc_voice_on {
+                            if let Some(ref mut vqc) = voice_qc {
+                                let ev = vqc.evaluate_against(&ref_wav_mt, &ref_wav_mt, &samples, sr as u32);
+                                (ev.mismatch.is_none(), crate::voice_qc::voice_rank_score(&ev))
+                            } else {
+                                (true, 0.5)
+                            }
+                        } else {
+                            (true, 0.5)
+                        };
+                        // Не подменяем чистый по голосу дубль дублем со сменой пола/дрейфом.
+                        if best_voice_ok && !take_voice_ok {
+                            continue;
+                        }
                         let wav = AudiocppEngine::encode_wav(&samples, sr, 1);
                         let _ = std::fs::write(&take_path, &wav);
                         if let Ok(td) = media::duration(&take_path) {
                             let score = (td - target).abs();
-                            if score < best_score {
+                            let better_voice = !best_voice_ok && (take_voice_ok || take_voice_rank > best_voice_rank + 0.05);
+                            if better_voice || (take_voice_ok == best_voice_ok && score < best_score) {
                                 best_score = score;
                                 best_path = take_path.clone();
+                                best_voice_ok = take_voice_ok;
+                                best_voice_rank = take_voice_rank;
                             }
                         }
                     }
@@ -2522,23 +2909,52 @@ fn build_dub(
                     .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|str_v| str_v.parse::<f64>().ok())))
                     .map(|t| t.clamp(0.05, 2.00));
                 let has_custom_voice = s.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_some();
-                let main_rw = if has_custom_voice { seg_rw.clone() } else { ref_of(s) };
-                let main_rt = if has_custom_voice { seg_rt.clone() } else { reftext_of(s) };
-                let alt = if has_custom_voice { None } else { alt_refs.get(spk) };
+                let main_rw = seg_rw.clone();
+                let main_rt = seg_rt.clone();
+                let alt = if has_custom_voice {
+                    None
+                } else if is_drama3 && !anchor_pool.is_empty() {
+                    if let Some(ref mut vqc) = voice_qc {
+                        let sig = vqc.signature_for(&main_rw);
+                        anchor_pool
+                            .best_match_for(&sig, s.speaker.as_deref(), Some(&main_rw))
+                            .map(|(p, t, _)| (p.clone(), t.map(str::to_string)))
+                            .or_else(|| alt_refs.get(spk).cloned())
+                    } else {
+                        alt_refs.get(spk).cloned()
+                    }
+                } else {
+                    alt_refs.get(spk).cloned()
+                };
                 let tgt_chars = count_speech_chars(tgtq);
-                // до 3 свежих попыток (низкая temperature по ENGINES_FINDINGS §1.3 + кап токенов §1.1):
-                // альт-реф 0.3 → альт-реф 0.15+RAS1 → основной 0.10 с новым seed
+                // до 3 свежих попыток (низкая temperature + для Drama 3 пониженный top_p):
                 let e_dur = (s.end - s.start).max(0.6);
                 let tok_part_qc = tok_json(e_dur);
                 let base = format!("\"top_k\":50{tok_part_qc},\"ras_win_len\":7,\"return_audio_in_tokens\":true");
+                let qc_chunks: Vec<String> = if is_drama3 {
+                    let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
+                    let formatted = build_tts_input("drama3", tgtq, prompt);
+                    crate::voice_qc::split_drama_chunks(&formatted, 200)
+                } else {
+                    vec![tgtq.to_string()]
+                };
                 let mut fixed = false;
                 for (k, (rw, rt, opts)) in {
                     let mut plan: Vec<(&PathBuf, Option<&str>, String)> = Vec::new();
-                    if let Some((ap, at_)) = alt {
-                        plan.push((ap, at_.as_deref(), format!("{{\"temperature\":0.30,\"top_p\":0.95,{base}}}")));
-                        plan.push((ap, at_.as_deref(), format!("{{\"temperature\":0.15,\"top_p\":0.90,\"ras_win_max_num_repeat\":1,{base},\"seed\":{}}}", (*fi as u64) * 1000 + 77)));
+                    if is_drama3 {
+                        let d_temp = custom_temp.or(proj.audio.drama_temp).unwrap_or(0.80);
+                        if let Some((ref ap, ref at_)) = alt {
+                            plan.push((ap, at_.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (*fi as u64) * 1000 + 66, 1, &tok_part_qc, true)));
+                            plan.push((ap, at_.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (*fi as u64) * 1000 + 77, 2, &tok_part_qc, true)));
+                        }
+                        plan.push((&main_rw, main_rt.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (*fi as u64) * 1000 + 88, 2, &tok_part_qc, true)));
+                    } else {
+                        if let Some((ref ap, ref at_)) = alt {
+                            plan.push((ap, at_.as_deref(), format!("{{\"temperature\":0.30,\"top_p\":0.95,{base}}}")));
+                            plan.push((ap, at_.as_deref(), format!("{{\"temperature\":0.15,\"top_p\":0.90,\"ras_win_max_num_repeat\":1,{base},\"seed\":{}}}", (*fi as u64) * 1000 + 77)));
+                        }
+                        plan.push((&main_rw, main_rt.as_deref(), format!("{{\"temperature\":0.10,\"top_p\":0.90,{base},\"seed\":{}}}", (*fi as u64) * 1000 + 88)));
                     }
-                    plan.push((&main_rw, main_rt.as_deref(), format!("{{\"temperature\":0.10,\"top_p\":0.90,{base},\"seed\":{}}}", (*fi as u64) * 1000 + 88)));
                     plan
                 }
                 .into_iter()
@@ -2561,38 +2977,48 @@ fn build_dub(
                         }
                     } else {
                         let eng = engine.as_ref().expect("локальный TTS (QC не для облака)");
-                        let drama_text;
-                        let synth_input = if paths.tts_engine == "drama3" {
-                            let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
-                            drama_text = build_tts_input("drama3", tgtq, prompt);
-                            &drama_text
-                        } else {
-                            tgtq
-                        };
-                        let synth_rt = if paths.tts_engine == "drama3" {
+                        let synth_rt = if is_drama3 {
                             Some(drama_effective_ref_text(proj.audio.drama_audio_only, rt))
                         } else {
                             rt
                         };
-                        match voice_clone_guarded(eng, synth_input, &rw.to_string_lossy(), synth_rt, &opts, vc_to) {
-                            Ok(v) => v,
-                            Err(e) if e.starts_with(ENGINE_STUCK) => {
-                                emit(progress, "tts", &format!(
-                                    "⚠ QC фраза #{}: {} — пропуск пересинтеза (движок недоступен)",
-                                    fi + 1, e
-                                ));
-                                *paths.tts_cache.lock().unwrap() = None;
+                        let d_temp = custom_temp.or(proj.audio.drama_temp).unwrap_or(0.80);
+                        match synth_chunks_once(
+                            eng,
+                            &qc_chunks,
+                            rw,
+                            synth_rt,
+                            &opts,
+                            is_drama3,
+                            d_temp,
+                            proj.audio.drama_seed,
+                            (*fi as u64) * 1000 + 88,
+                            k + 1,
+                            &tok_part_qc,
+                            vc_to,
+                            &paths.tts_cache,
+                            *fi,
+                            "QC",
+                            progress,
+                        ) {
+                            Ok(Some(v)) => v,
+                            Ok(None) => continue,
+                            Err(()) => {
                                 engine_dead = true;
                                 break;
-                            }
-                            Err(_) => {
-                                std::thread::sleep(Duration::from_millis(1000));
-                                continue;
                             }
                         }
                     };
                     if synth_defect(&smp, r, tgt_chars).is_some() {
                         continue;
+                    }
+                    if qc_voice_on {
+                        if let Some(ref mut vqc) = voice_qc {
+                            let ev = vqc.evaluate_against(&main_rw, rw, &smp, r as u32);
+                            if ev.mismatch.is_some() {
+                                continue;
+                            }
+                        }
                     }
                     let wav = AudiocppEngine::encode_wav(&smp, r, 1);
                     if std::fs::write(raw, &wav).is_ok() {
@@ -3104,7 +3530,8 @@ pub(crate) fn load_cached_speaker_refs(
 
 fn build_speaker_refs(
     segs: &[(usize, &dub_core::Segment)],
-    vocals16: &Path,
+    vocals_src: &Path,
+    ref_sr: u32,
     wd: &Path,
     ref_secs: f64,
     smart_ref_on: bool,
@@ -3125,7 +3552,7 @@ fn build_speaker_refs(
             let Some(pick) = pick_ref_window(&spk, segs, ref_secs) else { continue };
             let stag = safe_spk_tag(&spk);
             let ref_wav = wd.join(format!("ref_spk{stag}.wav"));
-            media::trim(vocals16, &ref_wav, pick.start, pick.end.max(pick.start + 0.05), 16_000)?;
+            media::trim(vocals_src, &ref_wav, pick.start, pick.end.max(pick.start + 0.05), ref_sr)?;
             refs.insert(spk.clone(), ref_wav);
             let t = if pick.exact_cover && !pick.src_text.is_empty() {
                 pick.src_text
@@ -3200,16 +3627,16 @@ fn build_speaker_refs(
         for (i, c) in good.iter().enumerate() {
             let p = wd.join(format!("ref_cand_spk{stag}_{i}.wav"));
             let trimmed = if smart_ref_on && (c.end - c.start > ref_secs + 0.1) {
-                media::trim_smart_ref(vocals16, &p, c.start, ref_secs).is_ok()
+                media::trim_smart_ref_sr(vocals_src, &p, c.start, ref_secs, ref_sr).is_ok()
             } else {
                 false
             };
             if !trimmed {
-                media::trim(vocals16, &p, c.start, c.end.min(c.start + ref_secs), 16_000)?;
+                media::trim(vocals_src, &p, c.start, c.end.min(c.start + ref_secs), ref_sr)?;
             }
             if smart_ref_on {
-                let _ = media::clean_and_align_reference_wav(&p);
-            } else {
+                let _ = media::clean_and_align_reference_wav_sr(&p, ref_sr);
+            } else if ref_sr == 16_000 {
                 let _ = media::align_wav_to_codec_frames(&p);
             }
             batch.push(p);
@@ -4363,7 +4790,13 @@ mod tests {
         assert_eq!(drama_params(seeded).seed, 2002);
         assert_eq!(drama_params(seeded).max_new, 140);
         assert!((drama_params(seeded).temperature - 0.8).abs() < 1e-6);
+        assert!((drama_params(seeded).top_p - 0.9).abs() < 1e-6);
         assert!((drama_params(first).temperature - 1.0).abs() < 1e-6);
+
+        let with_top_p = r#"{"temperature":0.55,"top_p":0.72,"seed":42}"#;
+        let p = drama_params(with_top_p);
+        assert!((p.temperature - 0.55).abs() < 1e-6);
+        assert!((p.top_p - 0.72).abs() < 1e-6);
     }
 
     #[test]

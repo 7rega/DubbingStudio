@@ -34,6 +34,7 @@ pub mod mcp;
 pub(crate) mod tempfile;
 pub(crate) mod project_files;
 pub mod subs_text;
+mod voice_qc;
 mod media;
 mod models;
 mod ocr;
@@ -3061,19 +3062,15 @@ async fn serve_file_range(
     use tower::ServiceExt;
     use tower_http::services::ServeFile;
     let svc = ServeFile::new(path);
-    match svc.oneshot(req).await {
-        Ok(mut resp) => {
-            if let Some(name) = download_name {
-                if let Ok(v) = axum::http::HeaderValue::from_str(&format!(
-                    "attachment; filename=\"{name}\""
-                )) {
-                    resp.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, v);
-                }
-            }
-            resp.map(axum::body::Body::new)
+    let Ok(mut resp) = svc.oneshot(req).await;
+    if let Some(name) = download_name {
+        if let Ok(v) = axum::http::HeaderValue::from_str(&format!(
+            "attachment; filename=\"{name}\""
+        )) {
+            resp.headers_mut().insert(axum::http::header::CONTENT_DISPOSITION, v);
         }
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+    resp.map(axum::body::Body::new)
 }
 
 // ─── GET /jobs/{job_id}/events (SSE) ────────────────────────────────────────

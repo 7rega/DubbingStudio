@@ -10,7 +10,7 @@ pub struct VoiceTexture {
     /// Гармоники к шуму в дБ (Harmonics-to-Noise Ratio).
     /// >12 дБ — чистый звонкий диктор; 7..12 дБ — нормальный разговорный; <7 дБ — хриплый, с песком, прокуренный.
     pub hnr: f32,
-    /// Спектральный наклон в дБ (отношение энергии <1000 Гц к энергии >=1000 Гц).
+    /// Спектральный наклон в дБ (отношение энергии <1000 Гц к энергии 1000..8000 Гц).
     /// >12 дБ — глубокий, глухой, тяжелый бас зрелого/пожилого; <6 дБ — яркий, звонкий молодой голос.
     pub spectral_tilt: f32,
 }
@@ -119,7 +119,7 @@ pub fn analyze_voice_texture(samples: &[f32], sr: u32) -> Option<VoiceTexture> {
             let power = re[k] * re[k] + im[k] * im[k];
             if freq < 1000.0 {
                 e_low += power;
-            } else {
+            } else if freq <= 8000.0 {
                 e_high += power;
             }
         }
@@ -248,6 +248,28 @@ mod tests {
         assert!(tex_bass.spectral_tilt > tex_bright.spectral_tilt,
             "Bass tilt ({:.1}) should be significantly higher than bright tilt ({:.1})",
             tex_bass.spectral_tilt, tex_bright.spectral_tilt
+        );
+    }
+
+    #[test]
+    fn test_spectral_tilt_consistent_across_sample_rates() {
+        let make_sig = |sr: u32| -> Vec<f32> {
+            let n = (sr as f32 * 0.5) as usize;
+            (0..n)
+                .map(|i| {
+                    let t = i as f32 / sr as f32;
+                    0.4 * (2.0 * std::f32::consts::PI * 200.0 * t).sin()
+                        + 0.4 * (2.0 * std::f32::consts::PI * 2400.0 * t).sin()
+                })
+                .collect()
+        };
+        let t16 = analyze_voice_texture(&make_sig(16_000), 16_000).unwrap();
+        let t44 = analyze_voice_texture(&make_sig(44_100), 44_100).unwrap();
+        assert!(
+            (t16.spectral_tilt - t44.spectral_tilt).abs() < 1.5,
+            "16k tilt ({:.2}) and 44.1k tilt ({:.2}) should match on 1..8kHz band",
+            t16.spectral_tilt,
+            t44.spectral_tilt
         );
     }
 }

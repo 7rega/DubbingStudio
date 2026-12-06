@@ -9,6 +9,7 @@ import {
   Languages,
   Mic2,
   Scissors,
+  ShieldCheck,
   Sparkles,
   SpellCheck,
   Star,
@@ -25,6 +26,8 @@ export default function QualitySection() {
   const { t } = useTranslation();
   const [qcAsr, setQcAsr] = useState(false);
   const [qcDur, setQcDur] = useState(true);
+  const [qcVoice, setQcVoice] = useState(true);
+  const [qcVoiceTimbre, setQcVoiceTimbre] = useState(true);
   const [multitake, setMultitake] = useState(false);
   const [trGender, setTrGender] = useState(true);
   const [trGenderCheck, setTrGenderCheck] = useState(true);
@@ -51,6 +54,8 @@ export default function QualitySection() {
         setBench(s.bench === "1");
         setQcAsr(s.qc_asr === "1");
         setQcDur(s.qc_duration !== "0");
+        setQcVoice(s.qc_voice !== "0");
+        setQcVoiceTimbre(s.qc_voice_timbre !== "0");
         setMultitake(s.multitake === "1");
         setTrGender(s.tr_gender !== "0");
         setTrGenderCheck(s.tr_gender_check !== "0");
@@ -120,6 +125,39 @@ export default function QualitySection() {
             busy={busyKey === "multitake"}
             onToggle={() => toggle("multitake", multitake, setMultitake)}
           />
+          <SettingSwitch
+            icon={ShieldCheck}
+            label={t("qc.voiceTitle", "Контроль голоса и пола (Voice QC)")}
+            hint={t("qc.voiceDesc", "авто-перегенерация при срыве пола (F0) или дрейфе тембра")}
+            tip={t("qc.voiceTip", "Проверять стабильность пола по F0 и схожесть тембра через WeSpeaker после синтеза каждой фразы")}
+            on={qcVoice}
+            busy={busyKey === "qc_voice"}
+            onToggle={() => toggle("qc_voice", qcVoice, setQcVoice)}
+          />
+          <AnimatePresence initial={false}>
+            {qcVoice && (
+              <motion.div
+                key="qc-voice-timbre-wrapper"
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                className="overflow-hidden !border-t-0"
+              >
+                <div className="border-t border-white/[0.06]">
+                  <SettingSwitch
+                    label={t("qc.voiceTimbreTitle", "Проверять схожесть тембра (WeSpeaker)")}
+                    hint={t("qc.voiceTimbreDesc", "отслеживать дрейф тембра (выкл — проверять только смену пола по F0)")}
+                    tip={t("qc.voiceTimbreTip", "Сверять эмбеддинг WeSpeaker с референсом. Отключите, если хотите ловить только смену пола без лишних повторов на характерных голосах.")}
+                    on={qcVoiceTimbre}
+                    nested
+                    busy={busyKey === "qc_voice_timbre"}
+                    onToggle={() => toggle("qc_voice_timbre", qcVoiceTimbre, setQcVoiceTimbre)}
+                  />
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </section>
 

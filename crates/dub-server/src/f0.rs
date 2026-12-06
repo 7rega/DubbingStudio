@@ -103,6 +103,22 @@ fn frame_f0(win: &[f32], sr: f64, min_lag: usize, max_lag: usize) -> Option<f64>
         }
         i += 1;
     }
+    // Защита от октавной ошибки вверх (захват 2-й гармоники, напр. 320 Гц вместо 160 Гц):
+    // на чистом тоне или обычном основном тоне lobe_max ≈ best_score, а 2*best_lag не выше.
+    // Если же первый лепесток заметно ниже пика (< 0.97 * best_score), а на 2*best_lag есть
+    // пик существенно сильнее (+0.03), значит первый лепесток был 2-й гармоникой — берём основной тон.
+    if lobe_max < best_score * 0.97 {
+        let target_2x = best_lag * 2;
+        if let Some(&(lag2, s2)) = scores
+            .iter()
+            .filter(|&&(l, _)| l.abs_diff(target_2x) <= 2)
+            .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            if s2 >= lobe_max + 0.03 {
+                best_lag = lag2;
+            }
+        }
+    }
     Some(sr / best_lag as f64)
 }
 
@@ -328,6 +344,21 @@ mod tests {
     fn empty_and_zero_sr() {
         assert!(median_f0(&[], 16_000).is_none());
         assert!(median_f0(&sine(120.0, 0.5, 16_000), 0).is_none());
+    }
+
+    #[test]
+    fn f0_prefers_160_over_strong_second_harmonic_320() {
+        let sr = 16_000;
+        let n = sr as usize;
+        // Основной тон 160 Гц + сильная 2-я гармоника 320 Гц (первый лепесток ACF > 0.90, но слабее 2x лага).
+        let sig: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f64 / sr as f64;
+                (0.22 * (2.0 * PI * 160.0 * t).sin() + 0.78 * (2.0 * PI * 320.0 * t).sin()) as f32
+            })
+            .collect();
+        let f = median_f0(&sig, sr).expect("voiced 160+320");
+        assert!((f - 160.0).abs() < 8.0, "ожидали ~160 Гц, получили {f}");
     }
 
     #[test]

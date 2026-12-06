@@ -154,6 +154,8 @@ pub fn is_selection_key(key: &str) -> bool {
             | "duck_on"         // дакинг фона под дубляжом (приглушать фон под речью); ВЫКЛ по умолчанию — не всем нужен
             | "qc_asr"          // "1" -> авто-проверка услышанного текста через Whisper ASR; "0" -> выкл (быстрый синтез)
             | "qc_duration"     // "1" -> строгий контроль длительности/растяжения; "0" -> без ограничений
+            | "qc_voice"        // "1" (по умолчанию) -> авто-контроль пола (F0) и тембра (Voice QC); "0" -> выкл
+            | "qc_voice_timbre" // "1" (по умолчанию) -> проверять схожесть тембра WeSpeaker; "0" -> только пол по F0
             | "multitake"       // "1" -> генерировать 3 дубля каждой фразы и выбирать лучший по таймингу; "0" -> один дубль (быстро)
             | "breath_on"       // "1" -> авто-вставка легких вдохов в паузах между фразами; "0" -> выкл
             | "speech_rate_on"  // "1" -> адаптация темпа генерации TTS под длину текста/слота; "0" -> дефолт темп
@@ -290,6 +292,24 @@ pub fn resolve_nemotron_path(mroot: &Path, _quant: &str) -> Option<std::path::Pa
     None
 }
 
+/// Прочитать булеву настройку из selection.json (дефолт true; "0" / false / 0 -> false).
+fn bool_selection_default_true(mroot: &Path, key: &str) -> bool {
+    load_selection(mroot)
+        .get(key)
+        .and_then(|v| {
+            if let Some(s) = v.as_str() {
+                Some(s != "0")
+            } else if let Some(b) = v.as_bool() {
+                Some(b)
+            } else if let Some(n) = v.as_i64() {
+                Some(n != 0)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(true)
+}
+
 /// Включён ли автоподбор голосов (Auto-Cast) из пака voices/. Дефолт true ("1"); выкл "0".
 pub fn auto_cast_enabled(mroot: &Path) -> bool {
     pick(&load_selection(mroot), "auto_cast_on") != Some("0")
@@ -297,38 +317,22 @@ pub fn auto_cast_enabled(mroot: &Path) -> bool {
 
 /// Включён ли мультимодальный анализ видеокадров (Vision): "0" -> выкл (Fast Text Mode), иначе вкл (дефолт true).
 pub fn vision_enabled(mroot: &Path) -> bool {
-    load_selection(mroot)
-        .get("vision_on")
-        .and_then(|v| {
-            if let Some(s) = v.as_str() {
-                Some(s != "0")
-            } else if let Some(b) = v.as_bool() {
-                Some(b)
-            } else if let Some(n) = v.as_i64() {
-                Some(n != 0)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(true)
+    bool_selection_default_true(mroot, "vision_on")
 }
 
 /// Включена ли умная нарезка референсов по естественным паузам речи (дефолт true / "1"; выкл "0").
 pub fn smart_ref_trim_enabled(mroot: &Path) -> bool {
-    load_selection(mroot)
-        .get("smart_ref_trim")
-        .and_then(|v| {
-            if let Some(s) = v.as_str() {
-                Some(s != "0")
-            } else if let Some(b) = v.as_bool() {
-                Some(b)
-            } else if let Some(n) = v.as_i64() {
-                Some(n != 0)
-            } else {
-                None
-            }
-        })
-        .unwrap_or(true)
+    bool_selection_default_true(mroot, "smart_ref_trim")
+}
+
+/// Включён ли авто-контроль голоса и тембра при синтезе (Voice QC; дефолт true / "1"; выкл "0").
+pub fn qc_voice_enabled(mroot: &Path) -> bool {
+    bool_selection_default_true(mroot, "qc_voice")
+}
+
+/// Включена ли проверка схожести тембра WeSpeaker внутри Voice QC (дефолт true / "1"; "0" -> только F0-контроль пола).
+pub fn qc_voice_timbre_enabled(mroot: &Path) -> bool {
+    bool_selection_default_true(mroot, "qc_voice_timbre")
 }
 
 /// Лимит токенов Higgs Audio v3 TTS.
@@ -1359,6 +1363,7 @@ mod secret_tests {
         assert!(!is_selection_key("or_key") && !is_selection_key("proxy_url") && !is_selection_key("srv_key"));
         assert!(is_selection_key("or_llm_on") && is_selection_key("llm_provider") && is_selection_key("srv_url"));
         assert!(is_selection_key("tts_engine") && is_selection_key("higgs_quant") && is_selection_key("higgs_execution") && is_selection_key("drama_vram_gb") && is_selection_key("sep_mode") && is_selection_key("diar_model") && is_selection_key("mcp_on"));
+        assert!(is_selection_key("qc_voice") && is_selection_key("qc_voice_timbre"));
         assert!(!is_selection_key("proxy_on") && !is_selection_key("proxy_mode"), "the proxy changes only through its form");
         assert!(is_selection_value("vision_provider", "server") && !is_selection_value("llm_provider", "ollama"));
         assert!(is_selection_value("drama_vram_gb", "0") && is_selection_value("drama_vram_gb", "6") && !is_selection_value("drama_vram_gb", "4"));
@@ -1398,6 +1403,13 @@ mod provider_tests {
         assert_eq!(server_url(&root), "http://192.168.1.5:1234/v1");
         assert_eq!(server_model(&root, "vision"), "qwen2.5-vl");
         assert_eq!(server_model(&root, "llm"), "");
+        assert!(qc_voice_enabled(&root));
+        assert!(qc_voice_timbre_enabled(&root));
+        set_selection(&root, "qc_voice_timbre", "0").unwrap();
+        assert!(qc_voice_enabled(&root));
+        assert!(!qc_voice_timbre_enabled(&root));
+        set_selection(&root, "qc_voice", "0").unwrap();
+        assert!(!qc_voice_enabled(&root));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

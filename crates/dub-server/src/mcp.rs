@@ -1099,7 +1099,7 @@ async fn call_route_raw(call: Call) -> Result<Reply, String> {
         }
     }
     .map_err(|error| error.to_string())?;
-    let response = api.oneshot(request).await.map_err(|error| error.to_string())?;
+    let Ok(response) = api.oneshot(request).await;
     let status = response.status();
     let mime = response.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or_default().to_string();
     let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024 * 1024).await.map_err(|error| error.to_string())?;

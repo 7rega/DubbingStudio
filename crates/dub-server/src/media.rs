@@ -220,13 +220,19 @@ pub fn extract_audio(video: &Path, out_wav: &Path, sr: u32, ac: u32) -> Result<(
     ])
 }
 
-/// WAV/медиа -> 16k mono (порт media.to_16k_mono).
-pub fn to_16k_mono(src: &Path, dst: &Path) -> Result<(), String> {
+/// Сконвертировать входной аудио/видеофайл в mono PCM WAV с заданной частотой `target_sr`.
+pub fn to_mono_sr(src: &Path, dst: &Path, target_sr: u32) -> Result<(), String> {
+    let ar = target_sr.to_string();
     run_ff(&[
         OsStr::new("-y"), OsStr::new("-i"), src.as_os_str(),
         OsStr::new("-vn"), OsStr::new("-ac"), OsStr::new("1"),
-        OsStr::new("-ar"), OsStr::new("16000"), dst.as_os_str(),
+        OsStr::new("-ar"), OsStr::new(&ar), dst.as_os_str(),
     ])
+}
+
+/// WAV/медиа -> 16k mono (порт media.to_16k_mono).
+pub fn to_16k_mono(src: &Path, dst: &Path) -> Result<(), String> {
+    to_mono_sr(src, dst, 16_000)
 }
 
 /// Длительность файла в секундах (ffprobe format.duration). Порт media.duration.
@@ -1191,25 +1197,42 @@ pub fn find_smart_ref_bounds(samples: &[f32], sr: u32, target_cap: f64) -> (f64,
     (t_start, t_end)
 }
 
-/// Умная нарезка аудио-референса по естественным паузам речи.
-/// 1. Считывает аудио (начиная со start_offset) в mono 16kHz.
+/// Записывает mono f32 сэмплы в 16-bit PCM WAV с указанной частотой `sample_rate`.
+fn write_pcm16_mono_wav(dst: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(dst, spec)
+        .map_err(|e| format!("create wav {}: {e}", dst.display()))?;
+    for &s in samples {
+        let pcm = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        writer.write_sample(pcm).map_err(|e| format!("write wav sample: {e}"))?;
+    }
+    writer.finalize().map_err(|e| format!("finalize wav {}: {e}", dst.display()))
+}
+
+/// Умная нарезка аудио-референса по естественным паузам речи с целевой частотой `target_sr`.
+/// 1. Считывает аудио (начиная со start_offset) в mono `target_sr`.
 /// 2. Отсекает тишину/шум в начале до момента вступления речи (T_start).
 /// 3. Сканирует НАЗАД от максимального потолка (target_cap) в сторону минимума (2.8с),
 ///    находя естественную паузу между словами (тихий участок >= 120мс).
 /// 4. Накладывает микро fade-in (15мс) и fade-out (30мс) для исключения щелчков.
-/// 5. Записывает чистый mono 16kHz PCM16 WAV в dst.
+/// 5. Записывает чистый mono `target_sr` PCM16 WAV в dst.
 /// Возвращает (abs_start, abs_end).
-pub fn trim_smart_ref(
+pub fn trim_smart_ref_sr(
     src: &Path,
     dst: &Path,
     start_offset: f64,
     target_cap: f64,
+    target_sr: u32,
 ) -> Result<(f64, f64), String> {
-    let (samples, sr) = if let Ok((mono, 16_000)) = crate::wavio::read_mono_f32(src) {
-        (mono, 16_000)
-    } else {
-        crate::wavio::decode_audio_mono_ffmpeg(src)
-            .map_err(|e| format!("decode {}: {e}", src.display()))?
+    let (samples, sr) = match crate::wavio::read_mono_f32(src) {
+        Ok((mono, sr)) if sr == target_sr => (mono, sr),
+        _ => crate::wavio::decode_audio_mono_ffmpeg_sr(src, target_sr)
+            .map_err(|e| format!("decode {}: {e}", src.display()))?,
     };
 
     let offset_samples = ((start_offset.max(0.0) * sr as f64).round() as usize).min(samples.len());
@@ -1223,9 +1246,11 @@ pub fn trim_smart_ref(
     let abs_start = start_offset + rel_start;
     let abs_end = start_offset + rel_end;
 
+    let zc_window = ((sr as f64) * 0.005).round().max(1.0) as usize;
+    let min_slice = ((sr as f64) * 0.010).round().max(1.0) as usize;
     let raw_idx_start = ((rel_start * sr as f64).round() as usize).min(available.len());
-    let idx_start = find_nearest_zero_crossing(available, raw_idx_start, 80);
-    let mut idx_end = ((rel_end * sr as f64).round() as usize).min(available.len()).max(idx_start + 160);
+    let idx_start = find_nearest_zero_crossing(available, raw_idx_start, zc_window);
+    let mut idx_end = ((rel_end * sr as f64).round() as usize).min(available.len()).max(idx_start + min_slice);
 
     // Квантование длины сэмпла кратно 640 сэмплам (40мс @ 16kHz) для точного совпадения фреймов
     // акустического и семантического кодеков Higgs/audio.cpp
@@ -1246,21 +1271,7 @@ pub fn trim_smart_ref(
     remove_dc_offset(&mut slice);
     apply_smooth_cosine_fades(&mut slice, sr, 0.015, 0.030);
 
-    // Запись в mono 16kHz PCM16 WAV
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 16_000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(dst, spec)
-        .map_err(|e| format!("create wav {}: {e}", dst.display()))?;
-    for &s in &slice {
-        let pcm = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        writer.write_sample(pcm).map_err(|e| format!("write sample: {e}"))?;
-    }
-    writer.finalize().map_err(|e| format!("finalize wav: {e}"))?;
-
+    write_pcm16_mono_wav(dst, &slice, sr)?;
     Ok((abs_start, abs_end))
 }
 
@@ -1307,25 +1318,21 @@ pub fn apply_smooth_cosine_fades(samples: &mut [f32], sr: u32, fade_in_secs: f64
     }
 }
 
-/// Выполняет полную DSP-подготовку голосового референса (Clean Emo-Ref / Smart Ref):
-/// 1. Читает mono 16kHz WAV.
-/// 2. Ищет ближайший переход через ноль (zero-crossing) в начале клипа (первые 5мс / 80 сэмплов).
-/// 3. Удаляет постоянную составляющую (DC offset).
-/// 4. При длине < 1.00с (16000 сэмплов) сначала сглаживает хвост аудио, а затем дополняет нулями до 16000.
-/// 5. При длине >= 1.00с квантует сэмплы кратно 640 сэмплам (40мс) для совпадения кодеков Higgs Audio v3 / audio.cpp.
-/// 6. Накладывает мягкие косинусные фейды (15мс fade-in, 30мс fade-out), гарантируя строго нулевой уровень на краях.
-/// 7. Записывает результат обратно в WAV.
-pub fn clean_and_align_reference_wav(wav_path: &Path) -> Result<(), String> {
+/// Выполняет полную DSP-подготовку голосового референса (Clean Emo-Ref / Smart Ref) на частоте `target_sr`:
+/// - При `target_sr == 16_000` сохраняет квантование по 640 сэмплам и минимум 1.00с для Higgs / audio.cpp.
+/// - При `target_sr == 44_100` (Drama 3) выполняет zero-crossing, удаление DC offset и косинусные фейды без 16k-квантования.
+pub fn clean_and_align_reference_wav_sr(wav_path: &Path, target_sr: u32) -> Result<(), String> {
     let (mut samples, sr) = match crate::wavio::read_mono_f32(wav_path) {
         Ok((s, sr)) => (s, sr),
         Err(e) => return Err(format!("clean_ref read {}: {e}", wav_path.display())),
     };
-    if sr != 16_000 || samples.is_empty() {
+    if sr != target_sr || samples.is_empty() {
         return Ok(());
     }
 
-    // 1. Поиск zero-crossing в окрестности старта (первые 5мс = 80 сэмплов)
-    let zc_start = find_nearest_zero_crossing(&samples, 0, 80);
+    // 1. Поиск zero-crossing в окрестности старта (первые 5мс)
+    let zc_window = ((sr as f64) * 0.005).round().max(1.0) as usize;
+    let zc_start = find_nearest_zero_crossing(&samples, 0, zc_window);
     if zc_start > 0 && zc_start < samples.len() / 4 {
         samples.drain(0..zc_start);
     }
@@ -1333,21 +1340,25 @@ pub fn clean_and_align_reference_wav(wav_path: &Path) -> Result<(), String> {
     // 2. Удаление постоянного смещения
     remove_dc_offset(&mut samples);
 
-    let frame_samples = 640; // 40мс @ 16kHz
-    let min_samples = 25 * frame_samples; // 16000 сэмплов (1.00 сек @ 16kHz)
+    if sr == 16_000 {
+        let frame_samples = 640; // 40мс @ 16kHz
+        let min_samples = 25 * frame_samples; // 16000 сэмплов (1.00 сек @ 16kHz)
 
-    if samples.len() < min_samples {
-        // Сначала мягко уводим в ноль сам хвост короткого звука, чтобы не было ступеньки перед нулями
-        apply_smooth_cosine_fades(&mut samples, sr, 0.015, 0.030);
-        // Затем дополняем чистой тишиной до минимального порога фреймов кодека
-        samples.resize(min_samples, 0.0);
-    } else {
-        // Усекаем до границы фрейма кодека
-        let rem = samples.len() % frame_samples;
-        if rem != 0 {
-            samples.truncate(samples.len() - rem);
+        if samples.len() < min_samples {
+            // Сначала мягко уводим в ноль сам хвост короткого звука, чтобы не было ступеньки перед нулями
+            apply_smooth_cosine_fades(&mut samples, sr, 0.015, 0.030);
+            // Затем дополняем чистой тишиной до минимального порога фреймов кодека
+            samples.resize(min_samples, 0.0);
+        } else {
+            // Усекаем до границы фрейма кодека
+            let rem = samples.len() % frame_samples;
+            if rem != 0 {
+                samples.truncate(samples.len() - rem);
+            }
+            // Накладываем фейды на итоговую длину
+            apply_smooth_cosine_fades(&mut samples, sr, 0.015, 0.030);
         }
-        // Накладываем фейды на итоговую длину
+    } else {
         apply_smooth_cosine_fades(&mut samples, sr, 0.015, 0.030);
     }
 
@@ -1358,21 +1369,7 @@ pub fn clean_and_align_reference_wav(wav_path: &Path) -> Result<(), String> {
         samples[last] = 0.0;
     }
 
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 16_000,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(wav_path, spec)
-        .map_err(|e| format!("clean_ref create {}: {e}", wav_path.display()))?;
-    for &s in &samples {
-        let pcm = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-        writer.write_sample(pcm).map_err(|e| format!("clean_ref write: {e}"))?;
-    }
-    writer.finalize().map_err(|e| format!("clean_ref finalize: {e}"))?;
-
-    Ok(())
+    write_pcm16_mono_wav(wav_path, &samples, sr)
 }
 
 /// Выравнивает количество сэмплов в mono 16kHz WAV-файле до целого числа фреймов (кратного 640 сэмплам / 40мс)
@@ -1404,19 +1401,7 @@ pub fn align_wav_to_codec_frames(wav_path: &Path) -> Result<(), String> {
     }
 
     if samples.len() != initial_len {
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 16_000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut writer = hound::WavWriter::create(wav_path, spec)
-            .map_err(|e| format!("align create {}: {e}", wav_path.display()))?;
-        for &s in &samples {
-            let pcm = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            writer.write_sample(pcm).map_err(|e| format!("align write: {e}"))?;
-        }
-        writer.finalize().map_err(|e| format!("align finalize: {e}"))?;
+        write_pcm16_mono_wav(wav_path, &samples, 16_000)?;
     }
     Ok(())
 }
@@ -1756,7 +1741,7 @@ mod pause_squeeze_tests {
             }
             writer.finalize().unwrap();
         }
-        clean_and_align_reference_wav(&tmp).unwrap();
+        clean_and_align_reference_wav_sr(&tmp, 16_000).unwrap();
         {
             let (samples, sr) = crate::wavio::read_mono_f32(&tmp).unwrap();
             assert_eq!(sr, 16_000);

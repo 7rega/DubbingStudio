@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use dub_core::Project;
 
-use crate::wavio;
+use crate::wavio::{self, cosine_similarity, resample_linear};
 
 /// Порог основного тона для разделения полов (Гц).
 pub const GENDER_F0_THRESHOLD_HZ: f32 = 160.0;
@@ -36,18 +36,28 @@ pub struct PackVoiceProfile {
     pub mtime: u64,
 }
 
+/// Версия схемы `.voices_cache.json`: сброс старых кэшей при изменении полосы расчёта Spectral Tilt.
+const VOICE_CACHE_VER: u32 = 2;
+
 /// Кэш базы голосов для исключения повторного анализа на каждом клике.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct VoiceCache {
+    #[serde(default)]
+    version: u32,
     voices: HashMap<String, PackVoiceProfile>,
 }
 
 impl VoiceCache {
     fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let mut c: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if c.version < VOICE_CACHE_VER {
+            c.voices.clear();
+            c.version = VOICE_CACHE_VER;
+        }
+        c
     }
 
     fn save(&self, path: &Path) {
@@ -64,13 +74,6 @@ pub fn estimate_f0_median(samples: &[f32], sr: u32) -> Option<f32> {
 }
 
 /// Скалярное произведение L2-нормированных векторов (косинусное сходство).
-fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
-    if a.is_empty() || b.is_empty() || a.len() != b.len() {
-        return 0.0;
-    }
-    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
-}
-
 /// Получение mtime файла в миллисекундах.
 fn file_mtime(p: &Path) -> u64 {
     std::fs::metadata(p)
@@ -99,6 +102,27 @@ fn matches_voice_marker(lower: &str, exact_tokens: &[&str], substrings: &[&str])
         }
     }
     false
+}
+
+/// Определение мягкого возрастного маркера по имени файла или роли (`old` / `young`).
+/// Не меняет категорию пола, используется только как дополнительный сигнал в `compute_match_score`.
+fn detect_age_tag(name: &str) -> Option<&'static str> {
+    let lower = name.to_lowercase();
+    if matches_voice_marker(
+        &lower,
+        &["old", "elder", "elderly", "senior", "grandpa", "grandma", "старик", "дед", "дедушка", "бабушка", "бабка", "пожилой", "пожилая", "возрастной", "старец"],
+        &["_old_", "_old", "old_"],
+    ) {
+        return Some("old");
+    }
+    if matches_voice_marker(
+        &lower,
+        &["young", "youth", "teen", "молодой", "молодая", "юный", "юная", "парень", "девушка"],
+        &["_young_", "_young", "young_"],
+    ) {
+        return Some("young");
+    }
+    None
 }
 
 /// Определение категории донорского голоса из пака voices/ (male, female, boy, girl, child).
@@ -265,7 +289,7 @@ fn detect_tract_gender(emb: &[f32], pack: &[PackVoiceProfile]) -> Option<&'stati
         }
     }
 
-    if fem_sims.is_empty() || male_sims.is_empty() {
+    if fem_sims.len() < 2 || male_sims.len() < 2 {
         return None;
     }
 
@@ -280,32 +304,13 @@ fn detect_tract_gender(emb: &[f32], pack: &[PackVoiceProfile]) -> Option<&'stati
     let male_avg: f32 = male_top_k.iter().sum::<f32>() / male_top_k.len() as f32;
 
     let margin = male_avg - fem_avg;
-    if margin > 0.03 {
+    if margin > 0.04 {
         Some("male")
-    } else if (fem_avg - male_avg) > 0.05 {
+    } else if (fem_avg - male_avg) > 0.04 {
         Some("female")
     } else {
         None
     }
-}
-
-/// Быстрый линейный ресемпл в памяти (без I/O и изменений файлов на диске).
-fn resample_linear(input: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
-    if input.is_empty() || src_sr == dst_sr {
-        return input.to_vec();
-    }
-    let ratio = dst_sr as f64 / src_sr as f64;
-    let out_len = ((input.len() as f64) * ratio).round() as usize;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = i as f64 / ratio;
-        let idx = src_pos.floor() as usize;
-        let frac = (src_pos - idx as f64) as f32;
-        let a = input.get(idx).copied().unwrap_or(0.0);
-        let b = input.get(idx + 1).copied().unwrap_or(a);
-        out.push(a + (b - a) * frac);
-    }
-    out
 }
 
 /// Сбор аудиофайлов из каталога (с опциональной рекурсией).
@@ -396,7 +401,8 @@ pub fn scan_pack_voices(
         if let Some(mut cached) = cache.voices.get(&rel_path).cloned() {
             if cached.mtime == mtime
                 && (!cached.embedding.is_empty() || embedder.is_none())
-                && (cached.hnr > 0.0 || cached.spectral_tilt > 0.0)
+                && cached.hnr > 0.0
+                && cached.spectral_tilt.is_finite()
             {
                 let fresh_gender = detect_voice_gender(&stem, cached.f0);
                 if cached.gender != fresh_gender {
@@ -493,6 +499,61 @@ impl SpeakerCandidate {
     }
 }
 
+/// Собрать сэмплы речи конкретного спикера из вокала (приоритетно чистые не-оверлапные сегменты).
+fn collect_speaker_audio(
+    spk_id: &str,
+    proj: &Project,
+    vocals_samples: &[f32],
+    sr: u32,
+) -> (Vec<f32>, usize, f64) {
+    let mut collected = Vec::new();
+    let mut total_sec = 0.0f64;
+    let mut line_count = 0usize;
+    let max_sample_len = (sr as f64 * 15.0) as usize; // до 15с сэмплов для замера
+
+    let mut clean_spans: Vec<(f64, f64)> = Vec::new();
+    let mut fallback_spans: Vec<(f64, f64)> = Vec::new();
+
+    for s in &proj.segments {
+        let spk = s.speaker.as_deref().unwrap_or("0");
+        if spk == spk_id && s.end > s.start {
+            let dur = s.end - s.start;
+            total_sec += dur;
+            line_count += 1;
+
+            let overlapped = proj.segments.iter().any(|o| {
+                let ospk = o.speaker.as_deref().unwrap_or("0");
+                ospk != spk_id && o.start < s.end && o.end > s.start
+            });
+            if !overlapped && dur >= 0.5 {
+                clean_spans.push((s.start, s.end));
+            } else {
+                fallback_spans.push((s.start, s.end));
+            }
+        }
+    }
+
+    let chosen = if !clean_spans.is_empty() {
+        clean_spans
+    } else {
+        fallback_spans
+    };
+
+    for (start, end) in chosen {
+        if collected.len() >= max_sample_len {
+            break;
+        }
+        let start_idx = ((start * sr as f64).round() as usize).min(vocals_samples.len());
+        let end_idx = ((end * sr as f64).round() as usize).min(vocals_samples.len());
+        if end_idx > start_idx {
+            let take = (end_idx - start_idx).min(max_sample_len - collected.len());
+            collected.extend_from_slice(&vocals_samples[start_idx..start_idx + take]);
+        }
+    }
+
+    (collected, line_count, total_sec)
+}
+
 /// Сбор реплик конкретного спикера из вокала и вычисление его профиля.
 fn extract_speaker_candidate(
     spk_id: &str,
@@ -504,28 +565,7 @@ fn extract_speaker_candidate(
     sr: u32,
     embedder: &mut Option<dub_faces::VoiceEmbedder>,
 ) -> SpeakerCandidate {
-    let mut collected = Vec::new();
-    let mut total_sec = 0.0f64;
-    let mut line_count = 0usize;
-    let max_sample_len = (sr as f64 * 15.0) as usize; // до 15с сэмплов для замера
-
-    // Собираем отрезки речи спикера
-    for s in &proj.segments {
-        let spk = s.speaker.as_deref().unwrap_or("0");
-        if spk == spk_id && s.end > s.start {
-            let dur = s.end - s.start;
-            total_sec += dur;
-            line_count += 1;
-
-            if collected.len() < max_sample_len {
-                let start_idx = ((s.start * sr as f64).round() as usize).min(vocals_samples.len());
-                let end_idx = ((s.end * sr as f64).round() as usize).min(vocals_samples.len());
-                if end_idx > start_idx {
-                    collected.extend_from_slice(&vocals_samples[start_idx..end_idx]);
-                }
-            }
-        }
-    }
+    let (collected, line_count, total_sec) = collect_speaker_audio(spk_id, proj, vocals_samples, sr);
 
     let embedding = if let Some(ref mut emb) = embedder {
         let samples_16k = if sr == 16_000 {
@@ -533,8 +573,14 @@ fn extract_speaker_candidate(
         } else {
             resample_linear(&collected, sr, 16_000)
         };
-        if !samples_16k.is_empty() {
-            emb.embed_samples(&samples_16k).unwrap_or_default()
+        let max_len = 16_000 * 12;
+        let slice = if samples_16k.len() > max_len {
+            &samples_16k[..max_len]
+        } else {
+            &samples_16k
+        };
+        if !slice.is_empty() {
+            emb.embed_samples(slice).unwrap_or_default()
         } else {
             Vec::new()
         }
@@ -549,7 +595,12 @@ fn extract_speaker_candidate(
         Some(val) => val,
         None => {
             // Если F0 не удалось замерить физически (тишина/шепот):
-            if tract_gender == Some("female") {
+            // сначала ориентируемся на пол из кастинга, затем на голосовой тракт WeSpeaker.
+            let cast_fem = casting_gender.is_some_and(|g| {
+                let gl = g.trim().to_lowercase();
+                gl == "female" || gl == "жен" || gl == "женский"
+            });
+            if cast_fem || tract_gender == Some("female") {
                 210.0
             } else {
                 135.0
@@ -578,52 +629,49 @@ fn compute_match_score(spk: &SpeakerCandidate, donor: &PackVoiceProfile, is_used
     let mut score = 0.0f32;
 
     // 1. Тембральное сходство WeSpeaker (косинус [-1..1])
-    let has_embs = !spk.embedding.is_empty() && !donor.embedding.is_empty();
-    if has_embs {
-        let cos = cosine_similarity(&spk.embedding, &donor.embedding);
-        score += cos;
+    if !spk.embedding.is_empty() && !donor.embedding.is_empty() {
+        score += cosine_similarity(&spk.embedding, &donor.embedding);
     }
 
-    // 2. Штраф за разницу регистров F0 (высоты тона).
-    // Человеческий слух воспринимает высоту тона логарифмически (в полутонах/октавах).
-    // Разница в октаву (x2 или /2) даст abs(log2) = 1.0. Умножаем на 1.5, чтобы сильно штрафовать.
+    // 2. Штраф за разницу регистров F0 (высоты тона в полутонах/октавах).
     let f0_ratio = donor.f0 / spk.f0.max(50.0);
     let f0_penalty = f0_ratio.log2().abs() * 1.5;
     score -= f0_penalty;
 
     // 3. Штраф за несовпадение фактуры/хрипоты (HNR).
-    // Разница в 8-10 дБ отличает чистый студийный голос от хриплого/прокуренного с песком.
-    if spk.hnr > 0.0 && donor.hnr > 0.0 {
+    if spk.hnr.is_finite() && donor.hnr.is_finite() {
         let hnr_diff = (donor.hnr - spk.hnr).abs();
-        score -= (hnr_diff / 10.0) * 0.35;
+        score -= (hnr_diff / 10.0) * 0.55;
     }
 
-    // 4. Штраф за несовпадение спектральной зрелости/глубины (Spectral Tilt).
-    // Разница в 8-10 дБ отличает глубокий зрелый грудной бас от яркого звонкого юношеского.
-    if spk.spectral_tilt > 0.0 && donor.spectral_tilt > 0.0 {
+    // 4. Штраф за несовпадение спектральной зрелости/глубины (Spectral Tilt, включая отрицательные значения ярких голосов).
+    if spk.spectral_tilt.is_finite() && donor.spectral_tilt.is_finite() {
         let tilt_diff = (donor.spectral_tilt - spk.spectral_tilt).abs();
-        score -= (tilt_diff / 10.0) * 0.25;
+        score -= (tilt_diff / 10.0) * 0.45;
+
+        // Защита от контраста «звонкий молодой ↔ хриплый старик».
+        let spk_bright = spk.hnr >= 10.5 && spk.spectral_tilt <= 7.0;
+        let spk_aged = spk.hnr <= 7.0 && spk.spectral_tilt >= 12.0;
+        let donor_bright = donor.hnr >= 10.5 && donor.spectral_tilt <= 7.0;
+        let donor_aged = donor.hnr <= 7.0 && donor.spectral_tilt >= 12.0;
+        if (spk_bright && donor_aged) || (spk_aged && donor_bright) {
+            score -= 0.45;
+        }
     }
 
-    // 5. Штраф за уже использованный голос (-0.5).
-    // Мы предпочитаем новые голоса, но если новый голос имеет плохой питч (штраф -1.0 и более),
-    // лучше повторно использовать идеально подходящий голос.
+    // 5. Мягкий учёт возрастного маркера из имени файла/персонажа (если задан явно).
+    if let (Some(sa), Some(da)) = (detect_age_tag(&spk.actor_name), detect_age_tag(&donor.name)) {
+        if sa == da {
+            score += 0.35;
+        } else {
+            score -= 0.35;
+        }
+    }
+
+    // 6. Мягкий штраф за уже использованный голос (-0.25): лучше повторить подходящий молодой голос,
+    // чем при дефиците свободных молодых голосов отдать молодому актёру свободного старика.
     if is_used {
-        score -= 0.5;
-    }
-
-    // Если эмбеддингов нет вообще — скоринг чисто по физическим акустическим параметрам
-    if !has_embs {
-        score = -f0_penalty;
-        if spk.hnr > 0.0 && donor.hnr > 0.0 {
-            score -= ((donor.hnr - spk.hnr).abs() / 10.0) * 0.35;
-        }
-        if spk.spectral_tilt > 0.0 && donor.spectral_tilt > 0.0 {
-            score -= ((donor.spectral_tilt - spk.spectral_tilt).abs() / 10.0) * 0.25;
-        }
-        if is_used {
-            score -= 0.5;
-        }
+        score -= 0.25;
     }
 
     score
@@ -719,6 +767,21 @@ pub fn auto_assign_pack_voices_direct(
     });
 
     // 8. Распределение доноров
+    let mut stem_counts: HashMap<String, usize> = HashMap::new();
+    for p in &pack_profiles {
+        *stem_counts.entry(p.name.to_lowercase()).or_insert(0) += 1;
+    }
+    let assign_voice_key = |p: &PackVoiceProfile| -> String {
+        if stem_counts.get(&p.name.to_lowercase()).copied().unwrap_or(0) > 1 {
+            Path::new(&p.rel_path)
+                .with_extension("")
+                .to_string_lossy()
+                .replace('\\', "/")
+        } else {
+            p.name.clone()
+        }
+    };
+
     let mut assigned_voices: HashMap<String, String> = HashMap::new();
     let mut assigned_scores: HashMap<String, f32> = HashMap::new();
     let mut used_voices: BTreeSet<String> = BTreeSet::new();
@@ -836,8 +899,8 @@ pub fn auto_assign_pack_voices_direct(
 
         // Сортируем кандидатов по итоговому скору, который теперь включает мягкий штраф за использование
         pool.sort_by(|a, b| {
-            let used_a = used_voices.contains(&a.name);
-            let used_b = used_voices.contains(&b.name);
+            let used_a = used_voices.contains(&a.rel_path);
+            let used_b = used_voices.contains(&b.rel_path);
             let score_a = compute_match_score(spk, a, used_a);
             let score_b = compute_match_score(spk, b, used_b);
 
@@ -845,10 +908,11 @@ pub fn auto_assign_pack_voices_direct(
         });
 
         if let Some(best) = pool.first() {
-            assigned_voices.insert(spk.spk_id.clone(), best.name.clone());
-            let used = used_voices.contains(&best.name);
+            let key = assign_voice_key(best);
+            assigned_voices.insert(spk.spk_id.clone(), key);
+            let used = used_voices.contains(&best.rel_path);
             assigned_scores.insert(spk.spk_id.clone(), compute_match_score(spk, best, used));
-            used_voices.insert(best.name.clone());
+            used_voices.insert(best.rel_path.clone());
         }
     }
 
@@ -1009,5 +1073,89 @@ mod tests {
         assert_eq!(detect_voice_gender("RU_Female_Anna", 220.0), "female");
         assert_eq!(detect_voice_gender("RU_Boy_Anton", 270.0), "boy");
         assert_eq!(detect_voice_gender("RU_Girl_Alisa", 280.0), "girl");
+    }
+
+    #[test]
+    fn test_young_bright_actor_prefers_used_young_over_unused_old() {
+        let young_spk = SpeakerCandidate {
+            spk_id: "1".into(),
+            actor_name: "Young_Hero".into(),
+            gender: "male".into(),
+            f0: 135.0,
+            hnr: 13.0,
+            spectral_tilt: -1.5, // отрицательный наклон яркого молодого голоса
+            embedding: vec![0.05; 256],
+            line_count: 8,
+            total_speech_sec: 14.0,
+        };
+
+        let used_young = PackVoiceProfile {
+            name: "Young_Actor".into(),
+            rel_path: "young.wav".into(),
+            gender: "male".into(),
+            f0: 132.0,
+            hnr: 12.5,
+            spectral_tilt: 1.0,
+            embedding: vec![0.05; 256],
+            mtime: 0,
+        };
+
+        let unused_old = PackVoiceProfile {
+            name: "Old_Grandpa".into(),
+            rel_path: "old.wav".into(),
+            gender: "male".into(),
+            f0: 105.0,
+            hnr: 5.5,
+            spectral_tilt: 14.5,
+            embedding: vec![0.05; 256],
+            mtime: 0,
+        };
+
+        let score_used_young = compute_match_score(&young_spk, &used_young, true);
+        let score_unused_old = compute_match_score(&young_spk, &unused_old, false);
+        assert!(
+            score_used_young > score_unused_old,
+            "Used young voice ({score_used_young:.2}) must outscore unused old voice ({score_unused_old:.2})"
+        );
+    }
+
+    #[test]
+    fn test_collect_speaker_audio_skips_overlaps_when_clean_exists() {
+        let mut proj = Project::default();
+        proj.segments = vec![
+            dub_core::Segment {
+                id: "s1".into(),
+                start: 0.0,
+                end: 2.0,
+                speaker: Some("0".into()),
+                ..Default::default()
+            },
+            dub_core::Segment {
+                id: "s2".into(),
+                start: 1.0, // перекрывается с s1!
+                end: 3.0,
+                speaker: Some("1".into()),
+                ..Default::default()
+            },
+            dub_core::Segment {
+                id: "s3".into(),
+                start: 4.0, // чистый сегмент спикера "0"
+                end: 6.0,
+                speaker: Some("0".into()),
+                ..Default::default()
+            },
+        ];
+
+        // В [0..2] лежит 0.1, а в [4..6] лежит 0.9: чистый отбор должен взять только [4..6].
+        let sr = 1000u32;
+        let mut vocals = vec![0.1_f32; 7000];
+        for sample in &mut vocals[4000..6000] {
+            *sample = 0.9;
+        }
+        let (collected, count, dur) = collect_speaker_audio("0", &proj, &vocals, sr);
+        assert_eq!(count, 2);
+        assert!((dur - 4.0).abs() < 1e-6);
+        assert_eq!(collected.len(), 2000);
+        assert!(collected.iter().all(|&x| (x - 0.9).abs() < 1e-6));
     }
 }
