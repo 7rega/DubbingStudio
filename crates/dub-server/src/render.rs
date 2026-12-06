@@ -769,7 +769,7 @@ fn synth_unit_with_retries(
                 timbre_retry = true;
                 let next_use_alt = alt_ref.is_some() && (force_alt || attempt >= 2);
                 let via = if next_use_alt {
-                    "альт-якорь"
+                    "альт-реф"
                 } else if is_drama3 {
                     "понижение temp/top_p"
                 } else {
@@ -2136,41 +2136,22 @@ fn build_dub(
     let mut custom_ref_cache: std::collections::HashMap<String, (PathBuf, Option<String>)> = std::collections::HashMap::new();
     let qc_voice_on = crate::models::qc_voice_enabled(&paths.models_root);
     let qc_voice_timbre_on = qc_voice_on && crate::models::qc_voice_timbre_enabled(&paths.models_root);
-    let mut voice_qc: Option<crate::voice_qc::VoiceQc> = if dirty_count > 0 && !cloud_tts_on && (qc_voice_on || is_drama3) {
-        let mut qc = crate::voice_qc::VoiceQc::load(&paths.models_root);
-        qc.set_check_timbre(qc_voice_timbre_on);
+    let mut voice_qc: Option<crate::voice_qc::VoiceQc> = if dirty_count > 0 && !cloud_tts_on {
         if qc_voice_on {
+            let mut qc = crate::voice_qc::VoiceQc::load(&paths.models_root);
+            qc.set_check_timbre(qc_voice_timbre_on);
             if qc_voice_timbre_on && qc.has_embedder() {
                 emit(progress, "tts", "Voice QC: активна проверка тембра (WeSpeaker) и пола (F0)");
             } else {
                 emit(progress, "tts", "Voice QC: активна проверка пола (F0)");
             }
+            Some(qc)
         } else {
             emit(progress, "tts", "Voice QC: отключён в настройках");
+            None
         }
-        Some(qc)
     } else {
         None
-    };
-    let anchor_pool = if is_drama3 && dirty_count > 0 && !cloud_tts_on {
-        if let Some(ref mut vqc) = voice_qc {
-            let pool = crate::voice_qc::VoiceAnchorPool::build(
-                &segs,
-                &vocals_ref,
-                wd,
-                paths.ref_secs,
-                smart_ref_on,
-                vqc,
-            );
-            if !pool.is_empty() {
-                emit(progress, "tts", &format!("Drama 3: собран пул из {} длинных 44.1кГц якорей голосов", pool.len()));
-            }
-            pool
-        } else {
-            crate::voice_qc::VoiceAnchorPool::default()
-        }
-    } else {
-        crate::voice_qc::VoiceAnchorPool::default()
     };
     for &(fi, s) in segs.iter() {
         if paths.is_cancelled() {
@@ -2343,8 +2324,7 @@ fn build_dub(
             None
         };
 
-        // Реф: если задан custom_ref -> используем его; иначе пробуем эмоц-реф,
-        // затем для Drama 3 (если эмоц-реф отклонён) -> акустический якорь из пула, затем identity-реф
+        // Реф: если задан custom_ref -> используем его; иначе пробуем эмоц-реф, иначе identity-реф спикера
         let has_custom_ref = custom_ref.is_some();
         let emo_ref = if has_custom_ref { None } else { emo_ref_of(s, &sid) };
         let (ref_wav, ref_text): (PathBuf, Option<String>) = if let Some(cr) = custom_ref {
@@ -2352,17 +2332,6 @@ fn build_dub(
         } else if let Some((er, et)) = emo_ref {
             eprintln!("[Emo-Ref] Фраза #{fi}: применён эмо-реф сцены ({})", er.display());
             (er, et)
-        } else if is_drama3 && !use_pack && !anchor_pool.is_empty() {
-            if let Some(ref mut vqc) = voice_qc {
-                if let Some((ap, at, sim)) = anchor_pool.best_match_for_segment(&vocals_ref, s.start, s.end, s.speaker.as_deref(), wd, vqc) {
-                    eprintln!("[Anchor-Pool] Фраза #{fi}: подобран 44.1кГц якорь (sim={sim:.2}, {})", ap.display());
-                    (ap, at)
-                } else {
-                    (ref_of(s), reftext_of(s))
-                }
-            } else {
-                (ref_of(s), reftext_of(s))
-            }
         } else {
             (ref_of(s), reftext_of(s))
         };
@@ -2437,16 +2406,6 @@ fn build_dub(
             let spk_key = s.speaker.clone().unwrap_or_else(|| "0".into());
             let seg_alt: Option<(PathBuf, Option<String>)> = if has_custom_ref {
                 None
-            } else if is_drama3 && !anchor_pool.is_empty() {
-                if let Some(ref mut vqc) = voice_qc {
-                    let sig = vqc.signature_for(&ref_wav);
-                    anchor_pool
-                        .best_match_for(&sig, s.speaker.as_deref(), Some(&ref_wav))
-                        .map(|(p, t, _)| (p.clone(), t.map(str::to_string)))
-                        .or_else(|| alt_refs.get(&spk_key).cloned())
-                } else {
-                    alt_refs.get(&spk_key).cloned()
-                }
             } else {
                 alt_refs.get(&spk_key).cloned()
             };
@@ -2913,16 +2872,6 @@ fn build_dub(
                 let main_rt = seg_rt.clone();
                 let alt = if has_custom_voice {
                     None
-                } else if is_drama3 && !anchor_pool.is_empty() {
-                    if let Some(ref mut vqc) = voice_qc {
-                        let sig = vqc.signature_for(&main_rw);
-                        anchor_pool
-                            .best_match_for(&sig, s.speaker.as_deref(), Some(&main_rw))
-                            .map(|(p, t, _)| (p.clone(), t.map(str::to_string)))
-                            .or_else(|| alt_refs.get(spk).cloned())
-                    } else {
-                        alt_refs.get(spk).cloned()
-                    }
                 } else {
                     alt_refs.get(spk).cloned()
                 };
