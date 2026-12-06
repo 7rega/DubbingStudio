@@ -29,7 +29,7 @@ export default function SettingSwitch({
     <div
       className={`flex items-center gap-3 px-3.5 py-2.5 transition-colors ${
         nested ? "pl-8 bg-white/[0.02]" : ""
-      }`}
+      } ${disabled ? "opacity-50" : ""}`}
       title={tip}
     >
       {Icon && <Icon size={15} className="shrink-0 text-[var(--color-accent)]" />}

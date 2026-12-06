@@ -819,6 +819,7 @@
   "qc": {
     "groupQc": "Controle de qualidade e verificação (QC)",
     "groupVoice": "Entonação e ritmo da fala",
+    "groupDrama3": "Drama 3: controle de voz e timbre",
     "groupSound": "Engenharia de som e masterização",
     "groupDiag": "Diagnóstico",
     "asrTitle": "Verificação de texto via ASR (QC)",
@@ -839,6 +840,10 @@
     "emoRefDesc": "reproduz a entonação, emoção e interpretação da cena original",
     "emoRefCleanTitle": "Emo-Ref inteligente (Smart Word-Trim)",
     "emoRefCleanDesc": "corte limpo nos limites das palavras sem respirações e ruídos",
+    "emoRefCompositeTitle": "Emo-Ref composto (< 3,6 s)",
+    "emoRefCompositeDesc": "anexa uma âncora longa limpa antes de um Emo-Ref curto para estabilizar o timbre",
+    "emoRefCompositeDisabledHint": "indisponível com Emo-Ref desativado",
+    "emoRefCompositeTip": "Apenas para Drama 3: se o Emo-Ref tiver menos de 3,6 s, adiciona antes 4–7 s de referência limpa da mesma voz (via WeSpeaker + F0). Requer Emo-Ref ativado.",
     "autoCastTitle": "Elenco automático de vozes (Auto-Cast)",
     "autoCastDesc": "seleção automática de vozes de voices/ de acordo com timbre e gênero dos personagens"
   },

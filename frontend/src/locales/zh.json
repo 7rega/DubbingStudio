@@ -819,6 +819,7 @@
   "qc": {
     "groupQc": "质量控制与校对 (QC)",
     "groupVoice": "语调与语速",
+    "groupDrama3": "Drama 3：音色与声纹控制",
     "groupSound": "音效制作与母带处理",
     "groupDiag": "诊断",
     "asrTitle": "通过 ASR 进行文本校对 (QC)",
@@ -839,6 +840,10 @@
     "emoRefDesc": "还原原视频场景的语调、情感与表达方式",
     "emoRefCleanTitle": "智能 Emo-Ref (Smart Word-Trim)",
     "emoRefCleanDesc": "精准截取词界，剔除呼吸杂音并保留叹词",
+    "emoRefCompositeTitle": "复合 Emo-Ref (< 3.6 秒)",
+    "emoRefCompositeDesc": "在较短的 Emo-Ref 前拼接长段清晰参考音色以稳定音色",
+    "emoRefCompositeDisabledHint": "关闭 Emo-Ref 时不可用",
+    "emoRefCompositeTip": "仅限 Drama 3：若 Emo-Ref 短于 3.6 秒，将在其前拼接 4–7 秒同声线清晰参考（通过 WeSpeaker + F0 匹配）。需开启 Emo-Ref。",
     "autoCastTitle": "自动分配声音 (Auto-Cast)",
     "autoCastDesc": "根据角色音色与性别自动从 voices/ 库分配声音"
   },

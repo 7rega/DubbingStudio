@@ -835,6 +835,7 @@
     "groupQc": "Контроль и сверка (QC)",
     "groupTranslation": "Перевод (Gemma MT)",
     "groupVoice": "Интонация и темп речи",
+    "groupDrama3": "Drama 3: контроль голоса и тембра",
     "groupSound": "Звукорежиссура и мастеринг",
     "groupDiag": "Диагностика",
     "trGender": {
@@ -870,6 +871,10 @@
     "emoRefDesc": "копирование интонации, эмоции и подачи оригинала сцены",
     "emoRefCleanTitle": "Умный Emo-Ref (Smart Word-Trim)",
     "emoRefCleanDesc": "чистый срез без вздохов, синхронизация текста при капе и охват восклицаний",
+    "emoRefCompositeTitle": "Композитный Emo-Ref (< 3.6 с)",
+    "emoRefCompositeDesc": "подклеивать длинный чистый якорь перед коротким Emo-Ref для удержания тембра",
+    "emoRefCompositeDisabledHint": "недоступно при выключенном Emo-Ref",
+    "emoRefCompositeTip": "Только для Drama 3: если Emo-Ref короче 3.6 с, перед ним добавляется 4–7 с чистого референса того же голоса (по WeSpeaker + F0). Требует включённого Emo-Ref.",
     "autoCastTitle": "Автоподбор голосов (Auto-Cast)",
     "autoCastDesc": "автоматический подбор голосов из voices/ по тембру и полу персонажей"
   },

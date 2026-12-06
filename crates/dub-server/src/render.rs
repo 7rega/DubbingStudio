@@ -1092,6 +1092,106 @@ pub fn count_speech_chars(s: &str) -> usize {
         .count()
 }
 
+/// Отобрать слова сегмента `s`, чьи таймстемпы укладываются до `trim_end`, для синхронного `ref_text`.
+fn sync_words_text_until(s: &dub_core::Segment, trim_end: f64) -> Option<String> {
+    let words = s.extra.get("words").and_then(|v| v.as_array()).filter(|w| !w.is_empty())?;
+    let fitting_words: Vec<&str> = words
+        .iter()
+        .filter(|w| {
+            w.get("end")
+                .and_then(|v| v.as_f64())
+                .map_or(false, |end_t| end_t <= trim_end + 0.10)
+        })
+        .filter_map(|w| w.get("word").and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .collect();
+    if fitting_words.is_empty() {
+        None
+    } else {
+        Some(fitting_words.join(" "))
+    }
+}
+
+/// Вычисляет максимальную допустимую длительность якоря для композитного Emo-Ref.
+/// Возвращает `None`, если `emo_dur >= 3.6` сек или оставшийся бюджет < `3.0` сек.
+pub(crate) fn composite_emo_ref_anchor_budget(cap: f64, emo_dur: f64) -> Option<f64> {
+    if emo_dur <= 0.0 || emo_dur >= crate::voice_qc::COMPOSITE_EMO_REF_MAX_SECS {
+        return None;
+    }
+    let gap_secs = crate::voice_qc::COMPOSITE_EMO_REF_GAP_MS as f64 / 1000.0;
+    let budget = cap - emo_dur - gap_secs;
+    if budget >= 3.0 {
+        Some(budget)
+    } else {
+        None
+    }
+}
+
+/// Если Emo-Ref короче порога (`< 3.6` с) и в пуле есть подходящий по WeSpeaker + F0 длинный якорь,
+/// собирает композитный WAV `[якорь] + [пауза] + [emo_ref]` и объединяет их `ref_text`.
+#[allow(clippy::too_many_arguments)]
+fn maybe_build_composite_emo_ref(
+    emo_wav: PathBuf,
+    emo_text: Option<String>,
+    emo_dur: f64,
+    s: &dub_core::Segment,
+    sid: &str,
+    fi: usize,
+    cap: f64,
+    ref_sr: u32,
+    wd: &Path,
+    is_drama3: bool,
+    emo_ref_composite_on: bool,
+    drama_audio_only: bool,
+    anchor_pool: &crate::voice_qc::DramaAnchorPool,
+    voice_qc: Option<&mut crate::voice_qc::VoiceQc>,
+) -> (PathBuf, Option<String>) {
+    if !emo_ref_composite_on || !is_drama3 || anchor_pool.is_empty() {
+        return (emo_wav, emo_text);
+    }
+    let Some(max_anchor_dur) = composite_emo_ref_anchor_budget(cap, emo_dur) else {
+        return (emo_wav, emo_text);
+    };
+    let Some(vqc) = voice_qc else {
+        return (emo_wav, emo_text);
+    };
+    let emo_sig = vqc.signature_for(&emo_wav);
+    let Some((anchor, cos)) = anchor_pool.best_match_for_emo_ref(&emo_sig, s.start, s.end, max_anchor_dur) else {
+        return (emo_wav, emo_text);
+    };
+    let comp_text = if drama_audio_only {
+        None
+    } else {
+        let combined = crate::voice_qc::combine_composite_ref_text(&anchor.ref_text, emo_text.as_deref());
+        if combined.is_none() {
+            return (emo_wav, emo_text);
+        }
+        combined
+    };
+    let comp_wav = wd.join(format!("emoref_comp_{sid}.wav"));
+    match crate::voice_qc::build_composite_emo_ref(
+        &anchor.wav_path,
+        &emo_wav,
+        &comp_wav,
+        crate::voice_qc::COMPOSITE_EMO_REF_GAP_MS,
+        ref_sr,
+    ) {
+        Ok(()) => {
+            eprintln!(
+                "[Emo-Ref] Фраза #{fi}: композитный реф (emo={emo_dur:.2}с + anchor={:.2}с, cos={cos:.2}) -> {}",
+                anchor.dur,
+                comp_wav.display()
+            );
+            (comp_wav, comp_text)
+        }
+        Err(e) => {
+            eprintln!("[Emo-Ref] Фраза #{fi}: сбой сборки композитного рефа ({e}) -> обычный emo-реф");
+            (emo_wav, emo_text)
+        }
+    }
+}
+
 /// Извлечение чистых пословных границ (или границ сегмента) и синхронизированного текста.
 /// Поддерживает как сегменты со словным потоком Whisper `s.extra["words"]`, так и ручные/импортированные
 /// фразы без слов. При короткой длительности (< 1.0с) адаптивно расширяет границы в свободную тишину
@@ -1193,23 +1293,7 @@ pub fn smart_word_bounds(
     // Синхронизация текста: если аудио обрезано по капу ref_secs и есть слова,
     // отбираем только слова, реально уложившиеся в отрезанный кусок звука trim_end.
     let text = if capped && has_words {
-        let words = maybe_words.unwrap();
-        let fitting_words: Vec<&str> = words
-            .iter()
-            .filter(|w| {
-                w.get("end")
-                    .and_then(|v| v.as_f64())
-                    .map_or(false, |end_t| end_t <= trim_end + 0.10)
-            })
-            .filter_map(|w| w.get("word").and_then(|v| v.as_str()))
-            .map(str::trim)
-            .filter(|w| !w.is_empty())
-            .collect();
-        if fitting_words.is_empty() {
-            None
-        } else {
-            Some(fitting_words.join(" "))
-        }
+        sync_words_text_until(s, trim_end)
     } else {
         let t = s.src_text.trim();
         if t.is_empty() {
@@ -1684,8 +1768,12 @@ fn build_dub(
             .and_then(|v| v.as_str())
             .map(|v| v == "1")
             .unwrap_or(false);
+    let emo_ref_composite_on = is_drama3
+        && emo_ref_on
+        && !use_pack
+        && crate::models::emo_ref_composite_enabled(&paths.models_root);
     let emo_enabled = emo_ref_on;
-    let emo_ref_of = |s: &dub_core::Segment, sid: &str| -> Option<(PathBuf, Option<String>)> {
+    let emo_ref_of = |s: &dub_core::Segment, sid: &str| -> Option<(PathBuf, Option<String>, f64)> {
         if !emo_enabled || dirty_count == 0 {
             return None;
         }
@@ -1716,17 +1804,26 @@ fn build_dub(
                 return None;
             }
         } else {
-            // Базовый режим (emo_ref_clean=0): 1:1 оригинальное поведение
+            // Базовый режим (emo_ref_clean=0): 1:1 оригинальное поведение (+ сохранение words при капе для Drama 3)
             if (s.end - s.start) < 1.0 {
                 return None; // слишком коротко (< 1.0с) для отдельного рефа
             }
             let end = s.end.min(s.start + cap);
             let capped = (s.end - s.start) > cap + 0.05;
-            let t = s.src_text.trim();
-            let txt = if capped || t.is_empty() { None } else { Some(t.to_string()) };
+            let txt = if capped {
+                if is_drama3 {
+                    sync_words_text_until(s, end)
+                } else {
+                    None
+                }
+            } else {
+                let t = s.src_text.trim();
+                if t.is_empty() { None } else { Some(t.to_string()) }
+            };
             (s.start, end, txt)
         };
 
+        let raw_dur = (raw_end - raw_start).max(0.0);
         let out = wd.join(format!("emoref_{sid}.wav"));
         match media::trim(&vocals_ref, &out, raw_start, raw_end.max(raw_start + 0.05), ref_sr) {
             Ok(()) => {
@@ -1735,7 +1832,7 @@ fn build_dub(
                 } else if !is_drama3 {
                     let _ = media::align_wav_to_codec_frames(&out);
                 }
-                Some((out, ref_text))
+                Some((out, ref_text, raw_dur))
             }
             Err(e) => {
                 eprintln!("[Emo-Ref] {sid}: сбой обрезки вокала ffmpeg ({e}) -> откат на identity-реф");
@@ -2136,22 +2233,50 @@ fn build_dub(
     let mut custom_ref_cache: std::collections::HashMap<String, (PathBuf, Option<String>)> = std::collections::HashMap::new();
     let qc_voice_on = crate::models::qc_voice_enabled(&paths.models_root);
     let qc_voice_timbre_on = qc_voice_on && crate::models::qc_voice_timbre_enabled(&paths.models_root);
-    let mut voice_qc: Option<crate::voice_qc::VoiceQc> = if dirty_count > 0 && !cloud_tts_on {
+    let mut voice_qc: Option<crate::voice_qc::VoiceQc> = if dirty_count > 0 && !cloud_tts_on && (qc_voice_on || emo_ref_composite_on) {
+        let mut qc = crate::voice_qc::VoiceQc::load(&paths.models_root);
+        qc.set_check_timbre(qc_voice_timbre_on);
         if qc_voice_on {
-            let mut qc = crate::voice_qc::VoiceQc::load(&paths.models_root);
-            qc.set_check_timbre(qc_voice_timbre_on);
             if qc_voice_timbre_on && qc.has_embedder() {
                 emit(progress, "tts", "Voice QC: активна проверка тембра (WeSpeaker) и пола (F0)");
             } else {
                 emit(progress, "tts", "Voice QC: активна проверка пола (F0)");
             }
-            Some(qc)
         } else {
             emit(progress, "tts", "Voice QC: отключён в настройках");
-            None
+        }
+        Some(qc)
+    } else {
+        if dirty_count > 0 && !cloud_tts_on {
+            emit(progress, "tts", "Voice QC: отключён в настройках");
+        }
+        None
+    };
+    let drama_anchor_pool = if emo_ref_composite_on && dirty_count > 0 && !cloud_tts_on {
+        if let Some(ref mut vqc) = voice_qc {
+            let pool = crate::voice_qc::DramaAnchorPool::build(
+                &segs,
+                &vocals_ref,
+                wd,
+                smart_ref_on,
+                vqc,
+            );
+            if !pool.is_empty() {
+                emit(
+                    progress,
+                    "tts",
+                    &format!(
+                        "Drama 3: пул композитного Emo-Ref ({} чистых якорей 44.1кГц)",
+                        pool.len()
+                    ),
+                );
+            }
+            pool
+        } else {
+            crate::voice_qc::DramaAnchorPool::default()
         }
     } else {
-        None
+        crate::voice_qc::DramaAnchorPool::default()
     };
     for &(fi, s) in segs.iter() {
         if paths.is_cancelled() {
@@ -2324,14 +2449,30 @@ fn build_dub(
             None
         };
 
-        // Реф: если задан custom_ref -> используем его; иначе пробуем эмоц-реф, иначе identity-реф спикера
+        // Реф: если задан custom_ref -> используем его; иначе пробуем эмоц-реф (для Drama 3 < 3.6с -> композитный), иначе identity-реф спикера
         let has_custom_ref = custom_ref.is_some();
         let emo_ref = if has_custom_ref { None } else { emo_ref_of(s, &sid) };
         let (ref_wav, ref_text): (PathBuf, Option<String>) = if let Some(cr) = custom_ref {
             cr
-        } else if let Some((er, et)) = emo_ref {
+        } else if let Some((er, et, emo_dur)) = emo_ref {
             eprintln!("[Emo-Ref] Фраза #{fi}: применён эмо-реф сцены ({})", er.display());
-            (er, et)
+            let cap = paths.ref_secs.min(REF_IDEAL_HI).max(1.0);
+            maybe_build_composite_emo_ref(
+                er,
+                et,
+                emo_dur,
+                s,
+                &sid,
+                fi,
+                cap,
+                ref_sr,
+                wd,
+                is_drama3,
+                emo_ref_composite_on,
+                proj.audio.drama_audio_only,
+                &drama_anchor_pool,
+                voice_qc.as_mut(),
+            )
         } else {
             (ref_of(s), reftext_of(s))
         };
@@ -4855,5 +4996,29 @@ mod tests {
         assert!(!missing.contains(&"0".to_string()));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_composite_emo_ref_anchor_budget_and_word_sync() {
+        // Порог < 3.6 сек и учёт капа
+        assert!(composite_emo_ref_anchor_budget(12.0, 3.6).is_none());
+        assert!(composite_emo_ref_anchor_budget(12.0, 4.2).is_none());
+        assert!(composite_emo_ref_anchor_budget(12.0, 0.0).is_none());
+        let b = composite_emo_ref_anchor_budget(12.0, 2.5).expect("2.5s should get anchor budget");
+        assert!((b - 9.25).abs() < 1e-6);
+        // При маленьком капе 4.0 сек и emo_dur = 2.0 сек места под 3-сек якорь не хватает
+        assert!(composite_emo_ref_anchor_budget(4.0, 2.0).is_none());
+
+        let mut s = seg("w1", 0.0, 15.0, "Fallback");
+        s.src_text = "One two three four five".into();
+        s.extra.insert(
+            "words".into(),
+            serde_json::json!([
+                {"word": "One", "start": 0.1, "end": 1.0},
+                {"word": "two", "start": 1.2, "end": 2.5},
+                {"word": "three", "start": 4.0, "end": 5.5}
+            ]),
+        );
+        assert_eq!(sync_words_text_until(&s, 2.6).as_deref(), Some("One two"));
     }
 }

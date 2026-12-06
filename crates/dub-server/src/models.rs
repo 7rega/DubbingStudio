@@ -207,6 +207,7 @@ pub fn is_selection_key(key: &str) -> bool {
             | "vo_lead_in"
             | "dub_reverb_match"
             | "emo_ref_clean"
+            | "emo_ref_composite"
             | "smart_ref_trim"
             | "mcp_on"          // "1" -> MCP включен (дефолт); "0" -> выключен
             // Прокси (режим, тип, адрес) меняется только через /engine/proxy/settings: там пароль уходит в хранилище
@@ -292,13 +293,13 @@ pub fn resolve_nemotron_path(mroot: &Path, _quant: &str) -> Option<std::path::Pa
     None
 }
 
-/// Прочитать булеву настройку из selection.json (дефолт true; "0" / false / 0 -> false).
-fn bool_selection_default_true(mroot: &Path, key: &str) -> bool {
+/// Прочитать булеву настройку из selection.json с заданным значением по умолчанию.
+fn bool_selection_with_default(mroot: &Path, key: &str, default: bool) -> bool {
     load_selection(mroot)
         .get(key)
         .and_then(|v| {
             if let Some(s) = v.as_str() {
-                Some(s != "0")
+                Some(s != "0" && !s.eq_ignore_ascii_case("false"))
             } else if let Some(b) = v.as_bool() {
                 Some(b)
             } else if let Some(n) = v.as_i64() {
@@ -307,7 +308,12 @@ fn bool_selection_default_true(mroot: &Path, key: &str) -> bool {
                 None
             }
         })
-        .unwrap_or(true)
+        .unwrap_or(default)
+}
+
+/// Прочитать булеву настройку из selection.json (дефолт true; "0" / false / 0 -> false).
+fn bool_selection_default_true(mroot: &Path, key: &str) -> bool {
+    bool_selection_with_default(mroot, key, true)
 }
 
 /// Включён ли автоподбор голосов (Auto-Cast) из пака voices/. Дефолт true ("1"); выкл "0".
@@ -333,6 +339,11 @@ pub fn qc_voice_enabled(mroot: &Path) -> bool {
 /// Включена ли проверка схожести тембра WeSpeaker внутри Voice QC (дефолт true / "1"; "0" -> только F0-контроль пола).
 pub fn qc_voice_timbre_enabled(mroot: &Path) -> bool {
     bool_selection_default_true(mroot, "qc_voice_timbre")
+}
+
+/// Включён ли композитный Emo-Ref (< 3.6 с) для Drama 3 (дефолт false / "0"; вкл "1").
+pub fn emo_ref_composite_enabled(mroot: &Path) -> bool {
+    bool_selection_with_default(mroot, "emo_ref_composite", false)
 }
 
 /// Лимит токенов Higgs Audio v3 TTS.
@@ -1364,6 +1375,7 @@ mod secret_tests {
         assert!(is_selection_key("or_llm_on") && is_selection_key("llm_provider") && is_selection_key("srv_url"));
         assert!(is_selection_key("tts_engine") && is_selection_key("higgs_quant") && is_selection_key("higgs_execution") && is_selection_key("drama_vram_gb") && is_selection_key("sep_mode") && is_selection_key("diar_model") && is_selection_key("mcp_on"));
         assert!(is_selection_key("qc_voice") && is_selection_key("qc_voice_timbre"));
+        assert!(is_selection_key("emo_ref_composite"));
         assert!(!is_selection_key("proxy_on") && !is_selection_key("proxy_mode"), "the proxy changes only through its form");
         assert!(is_selection_value("vision_provider", "server") && !is_selection_value("llm_provider", "ollama"));
         assert!(is_selection_value("drama_vram_gb", "0") && is_selection_value("drama_vram_gb", "6") && !is_selection_value("drama_vram_gb", "4"));
@@ -1410,6 +1422,11 @@ mod provider_tests {
         assert!(!qc_voice_timbre_enabled(&root));
         set_selection(&root, "qc_voice", "0").unwrap();
         assert!(!qc_voice_enabled(&root));
+        assert!(!emo_ref_composite_enabled(&root));
+        set_selection(&root, "emo_ref_composite", "1").unwrap();
+        assert!(emo_ref_composite_enabled(&root));
+        set_selection(&root, "emo_ref_composite", "0").unwrap();
+        assert!(!emo_ref_composite_enabled(&root));
         std::fs::remove_dir_all(&root).unwrap();
     }
 

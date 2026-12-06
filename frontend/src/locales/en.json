@@ -835,6 +835,7 @@
     "groupQc": "Quality Control & Checks (QC)",
     "groupTranslation": "Translation (Gemma MT)",
     "groupVoice": "Speech Tempo & Emotion",
+    "groupDrama3": "Drama 3: Voice & Timbre Control",
     "groupSound": "Sound Design & Mastering",
     "groupDiag": "Diagnostics",
     "trGender": {
@@ -870,6 +871,10 @@
     "emoRefDesc": "Transfers tone, emotions and delivery from original video",
     "emoRefCleanTitle": "Smart Emo-Ref (Smart Word-Trim)",
     "emoRefCleanDesc": "Clean word boundary cuts without breaths and noise",
+    "emoRefCompositeTitle": "Composite Emo-Ref (< 3.6 s)",
+    "emoRefCompositeDesc": "prepend a long clean anchor before short Emo-Ref clips to stabilize timbre",
+    "emoRefCompositeDisabledHint": "unavailable while Emo-Ref is off",
+    "emoRefCompositeTip": "Drama 3 only: if Emo-Ref is shorter than 3.6 s, prepends 4–7 s of a clean reference of the same voice (matched via WeSpeaker + F0). Requires Emo-Ref to be enabled.",
     "autoCastTitle": "Voice Auto-Cast",
     "autoCastDesc": "Automatically assign voices from voices/ by speaker gender and tone"
   },

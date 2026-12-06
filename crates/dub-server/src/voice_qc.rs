@@ -3,13 +3,26 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use dub_core::Segment;
 use dub_faces::{wespeaker_path, VoiceEmbedder};
 
 use crate::f0::{self, Gender};
+use crate::media;
 use crate::wavio;
 
 /// Порог косинусного сходства WeSpeaker по умолчанию для кросс-язычного клонирования.
 const DEFAULT_VOICE_COS_THRESHOLD: f32 = 0.30;
+/// Порог косинусного сходства WeSpeaker при подборе длинного якоря к Emo-Ref (один язык оригинала; калибровано в casting.rs).
+const DEFAULT_ANCHOR_MIN_COS: f32 = 0.42;
+/// Порог длительности Emo-Ref (сек), ниже которого для Drama 3 подклеивается длинный якорь.
+pub const COMPOSITE_EMO_REF_MAX_SECS: f64 = 3.6;
+/// Пауза между длинным якорем и Emo-Ref в композитном референсе (мс).
+pub const COMPOSITE_EMO_REF_GAP_MS: u32 = 250;
+/// Максимальная медиана F0 (Гц) для спокойного якоря тембра (отсекает выкрики/фальцет).
+const MAX_ANCHOR_F0_HZ: f64 = 265.0;
+const ANCHOR_IDEAL_MIN_SECS: f64 = 4.0;
+const ANCHOR_IDEAL_MAX_SECS: f64 = 7.0;
+const ANCHOR_FALLBACK_MIN_SECS: f64 = 3.0;
 /// Ширина пограничной зоны cos: при совпадении высоты F0 снижаем порог на эту величину.
 const TIMBRE_BAND_WIDTH: f32 = 0.04;
 /// Максимальное относительное отклонение F0 для допуска в пограничной зоне при одном уверенном поле (~±2.5 полутона).
@@ -463,6 +476,304 @@ pub fn concat_drama_chunks(chunks: &[Vec<f32>], sr: u32, gap_ms: u32) -> Vec<f32
     out
 }
 
+/// Порог косинуса WeSpeaker при подборе якоря к Emo-Ref (env `DUB_DRAMA_ANCHOR_COS`, дефолт `0.42`).
+pub fn anchor_min_cos() -> f32 {
+    std::env::var("DUB_DRAMA_ANCHOR_COS")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .map(|v| v.clamp(0.15, 0.90))
+        .unwrap_or(DEFAULT_ANCHOR_MIN_COS)
+}
+
+/// Один чистый длинный якорь голоса для стабилизации тембра короткого Emo-Ref в Drama 3.
+#[derive(Clone, Debug)]
+pub struct DramaAnchor {
+    pub wav_path: PathBuf,
+    pub ref_text: String,
+    pub seg_start: f64,
+    pub seg_end: f64,
+    pub dur: f64,
+    pub sig: VoiceRefSig,
+}
+
+/// Извлекает границы и синхронный текст для якоря длиной `[min_dur, max_dur]`.
+/// Для сегментов длиннее `max_dur` использует пословные таймстемпы `words`, чтобы не терять соответствие `ref_text`.
+fn extract_anchor_bounds_and_text(s: &Segment, min_dur: f64, max_dur: f64) -> Option<(f64, f64, String)> {
+    let maybe_words = s.extra.get("words").and_then(|v| v.as_array()).filter(|w| !w.is_empty());
+    if let Some(words) = maybe_words {
+        let first_start = words.first().and_then(|w| w.get("start")).and_then(|v| v.as_f64())?;
+        if first_start < 0.0 {
+            return None;
+        }
+        let mut last_end = first_start;
+        let mut fitting_words: Vec<&str> = Vec::new();
+        for w in words {
+            let Some(end_t) = w.get("end").and_then(|v| v.as_f64()) else {
+                continue;
+            };
+            if end_t <= first_start + max_dur + 0.05 {
+                if let Some(word_txt) = w.get("word").and_then(|v| v.as_str()).map(str::trim).filter(|t| !t.is_empty()) {
+                    fitting_words.push(word_txt);
+                    last_end = end_t;
+                }
+            } else {
+                break;
+            }
+        }
+        if fitting_words.len() >= 3 && last_end > first_start {
+            let ws = (first_start - 0.020).max(s.start).max(0.0);
+            let we = (last_end + 0.030).min(s.end);
+            let dur = we - ws;
+            if dur >= min_dur && dur <= max_dur + 0.15 {
+                return Some((ws, we, fitting_words.join(" ")));
+            }
+        }
+    }
+
+    let dur = s.end - s.start;
+    if dur >= min_dur && dur <= max_dur + 0.05 {
+        let t = s.src_text.trim();
+        if !t.is_empty() {
+            return Some((s.start.max(0.0), s.end, t.to_string()));
+        }
+    }
+    None
+}
+
+/// Пул чистых длинных якорей оригинального вокала (44.1 кГц) для композитного Emo-Ref.
+#[derive(Clone, Debug, Default)]
+pub struct DramaAnchorPool {
+    anchors: Vec<DramaAnchor>,
+}
+
+impl DramaAnchorPool {
+    /// Собрать пул чистых длинных фрагментов из оригинального вокала `vocals` (без перекрытий спикеров).
+    pub fn build(
+        segs: &[(usize, &Segment)],
+        vocals: &Path,
+        wd: &Path,
+        smart_ref_on: bool,
+        qc: &mut VoiceQc,
+    ) -> Self {
+        let mut pool = Self::default();
+        if !vocals.is_file() || segs.is_empty() || !qc.has_embedder() {
+            return pool;
+        }
+
+        let mut cands: Vec<(usize, f64, f64, String, f64)> = Vec::new();
+        for min_dur in [ANCHOR_IDEAL_MIN_SECS, ANCHOR_FALLBACK_MIN_SECS] {
+            cands.clear();
+            for &(fi, s) in segs {
+                let Some((ws, we, txt)) = extract_anchor_bounds_and_text(s, min_dur, ANCHOR_IDEAL_MAX_SECS) else {
+                    continue;
+                };
+                let dur = we - ws;
+                let cps = txt.chars().count() as f64 / dur.max(0.1);
+                if cps < 6.0 {
+                    continue;
+                }
+                let spk = s.speaker.as_deref().unwrap_or("0");
+                let overlapped = segs.iter().any(|(_, o)| {
+                    let ospk = o.speaker.as_deref().unwrap_or("0");
+                    ospk != spk && o.start < we && o.end > ws
+                });
+                if overlapped {
+                    continue;
+                }
+                let cps_score = (1.0 - (cps - 14.0).abs() / 14.0).clamp(0.2, 1.0);
+                let dur_score = (dur / ANCHOR_IDEAL_MAX_SECS).clamp(0.4, 1.0);
+                cands.push((fi, ws, we, txt, cps_score * dur_score));
+            }
+            if !cands.is_empty() {
+                break;
+            }
+        }
+
+        cands.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
+        cands.truncate(32);
+
+        for (fi, ws, we, ref_text, _) in cands {
+            let wav_path = wd.join(format!("drama_anchor_{fi}.wav"));
+            if media::trim(vocals, &wav_path, ws, we.max(ws + 0.05), 44_100).is_err() || !wav_path.is_file() {
+                continue;
+            }
+            if smart_ref_on {
+                let _ = media::clean_and_align_reference_wav_sr(&wav_path, 44_100);
+            }
+            let sig = qc.signature_for(&wav_path);
+            if sig.embedding.is_none() || sig.f0.is_some_and(|f| f > MAX_ANCHOR_F0_HZ) {
+                continue;
+            }
+            pool.anchors.push(DramaAnchor {
+                wav_path,
+                ref_text,
+                seg_start: ws,
+                seg_end: we,
+                dur: we - ws,
+                sig,
+            });
+        }
+
+        pool
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchors.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.anchors.len()
+    }
+
+    /// Подобрать ближайший по голосу WeSpeaker + F0 длинный якорь для `emo_sig` (игнорируя метку спикера диаризации).
+    pub fn best_match_for_emo_ref(
+        &self,
+        emo_sig: &VoiceRefSig,
+        seg_start: f64,
+        seg_end: f64,
+        max_anchor_dur: f64,
+    ) -> Option<(&DramaAnchor, f32)> {
+        self.best_match_with_threshold(emo_sig, seg_start, seg_end, max_anchor_dur, anchor_min_cos())
+    }
+
+    fn best_match_with_threshold(
+        &self,
+        emo_sig: &VoiceRefSig,
+        seg_start: f64,
+        seg_end: f64,
+        max_anchor_dur: f64,
+        min_cos: f32,
+    ) -> Option<(&DramaAnchor, f32)> {
+        let emo_emb = emo_sig.embedding.as_deref()?;
+        let mut best: Option<(&DramaAnchor, f32, f32)> = None;
+
+        for anchor in &self.anchors {
+            if anchor.dur > max_anchor_dur {
+                continue;
+            }
+            // Не склеиваем фразу саму с собой.
+            if anchor.seg_start < seg_end && anchor.seg_end > seg_start {
+                continue;
+            }
+            if anchor.sig.f0.is_some_and(|f| f > MAX_ANCHOR_F0_HZ) {
+                continue;
+            }
+            if let (Some(ef0), Some(af0)) = (emo_sig.f0, anchor.sig.f0) {
+                let opposite_gender =
+                    matches!((emo_sig.gender, anchor.sig.gender), (Some(eg), Some(ag)) if eg != ag);
+                if opposite_gender {
+                    continue;
+                }
+                if (ef0 - af0).abs() > GENDER_FLIP_MIN_DELTA_HZ
+                    && (emo_sig.gender.is_none() || anchor.sig.gender.is_none())
+                {
+                    continue;
+                }
+            }
+            let Some(anchor_emb) = anchor.sig.embedding.as_deref() else {
+                continue;
+            };
+            let cos = wavio::cosine_similarity(emo_emb, anchor_emb);
+            if cos < min_cos {
+                continue;
+            }
+            // Лёгкий приоритет более длинного якоря при близком косинусе.
+            let rank = cos + (anchor.dur.min(ANCHOR_IDEAL_MAX_SECS) as f32) * 0.005;
+            if best.map_or(true, |(_, _, br)| rank > br) {
+                best = Some((anchor, cos, rank));
+            }
+        }
+
+        best.map(|(a, cos, _)| (a, cos))
+    }
+}
+
+/// Вычислить RMS по активным речевым сэмплам (или по всему сигналу, если тихо).
+fn active_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for &s in samples {
+        if s.abs() > 0.005 {
+            sum += (s as f64) * (s as f64);
+            count += 1;
+        }
+    }
+    if count >= 64 {
+        return (sum / count as f64).sqrt() as f32;
+    }
+    let full_sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (full_sum / samples.len() as f64).sqrt() as f32
+}
+
+fn read_mono_at_sr(path: &Path, target_sr: u32) -> Result<Vec<f32>, String> {
+    match wavio::read_mono_f32(path) {
+        Ok((samples, sr)) if sr == target_sr && !samples.is_empty() => Ok(samples),
+        _ => wavio::decode_audio_mono_ffmpeg_sr(path, target_sr).map(|(s, _)| s),
+    }
+}
+
+/// Собрать композитный WAV `[anchor] + [pause_ms тишины] + [emo]` на `target_sr`
+/// с мягким выравниванием громкости якоря под `emo` (±6 дБ) и косинусными фейдами.
+pub fn build_composite_emo_ref(
+    anchor_wav: &Path,
+    emo_wav: &Path,
+    out_wav: &Path,
+    pause_ms: u32,
+    target_sr: u32,
+) -> Result<(), String> {
+    let mut anchor = read_mono_at_sr(anchor_wav, target_sr)?;
+    let mut emo = read_mono_at_sr(emo_wav, target_sr)?;
+    if anchor.is_empty() || emo.is_empty() {
+        return Err("composite emo_ref: empty input audio".into());
+    }
+
+    let rms_a = active_rms(&anchor);
+    let rms_e = active_rms(&emo);
+    if rms_a > 1e-4 && rms_e > 1e-4 {
+        let mut gain = (rms_e / rms_a).clamp(0.5, 2.0);
+        let peak_a = anchor.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        if peak_a > 1e-4 && peak_a * gain > 0.95 {
+            gain = 0.95 / peak_a;
+        }
+        if (gain - 1.0).abs() > 0.03 {
+            for s in &mut anchor {
+                *s *= gain;
+            }
+        }
+    }
+
+    media::remove_dc_offset(&mut anchor);
+    media::remove_dc_offset(&mut emo);
+    media::apply_smooth_cosine_fades(&mut anchor, target_sr, 0.015, 0.015);
+    media::apply_smooth_cosine_fades(&mut emo, target_sr, 0.015, 0.015);
+
+    let gap_samples = ((target_sr as f64) * (pause_ms as f64) / 1000.0).round() as usize;
+    let mut out = Vec::with_capacity(anchor.len() + gap_samples + emo.len());
+    out.extend_from_slice(&anchor);
+    out.resize(out.len() + gap_samples, 0.0);
+    out.extend_from_slice(&emo);
+    if let Some(last) = out.last_mut() {
+        *last = 0.0;
+    }
+
+    media::write_pcm16_mono_wav(out_wav, &out, target_sr)
+}
+
+/// Объединить текст якоря и Emo-Ref. Если текст Emo-Ref отсутствует/пуст, возвращает `None`,
+/// чтобы не подавать текст только первой половины композитного аудио.
+pub fn combine_composite_ref_text(anchor_text: &str, emo_text: Option<&str>) -> Option<String> {
+    let a = anchor_text.trim();
+    let e = emo_text.map(str::trim).filter(|t| !t.is_empty())?;
+    if a.is_empty() {
+        None
+    } else {
+        Some(format!("{a} {e}"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -633,5 +944,103 @@ mod tests {
         // 1000 + 500 gap + 1000 = 2500 samples
         assert_eq!(out.len(), 2500);
         assert_eq!(out[1200], 0.0);
+    }
+
+    #[test]
+    fn test_drama_anchor_pool_ignores_speaker_label_and_guards_gender() {
+        let pool = DramaAnchorPool {
+            anchors: vec![
+                DramaAnchor {
+                    wav_path: PathBuf::from("female_wrong_label.wav"),
+                    ref_text: "Female line".into(),
+                    seg_start: 10.0,
+                    seg_end: 15.0,
+                    dur: 5.0,
+                    sig: VoiceRefSig {
+                        f0: Some(225.0),
+                        gender: Some(Gender::Female),
+                        embedding: Some(vec![0.99, 0.14, 0.0]),
+                    },
+                },
+                DramaAnchor {
+                    wav_path: PathBuf::from("male_true_match.wav"),
+                    ref_text: "Clean male anchor".into(),
+                    seg_start: 20.0,
+                    seg_end: 26.0,
+                    dur: 6.0,
+                    sig: VoiceRefSig {
+                        f0: Some(115.0),
+                        gender: Some(Gender::Male),
+                        embedding: Some(vec![0.85, 0.526, 0.0]),
+                    },
+                },
+                DramaAnchor {
+                    wav_path: PathBuf::from("male_current_seg.wav"),
+                    ref_text: "Self".into(),
+                    seg_start: 1.0,
+                    seg_end: 3.0,
+                    dur: 2.0,
+                    sig: VoiceRefSig {
+                        f0: Some(115.0),
+                        gender: Some(Gender::Male),
+                        embedding: Some(vec![1.0, 0.0, 0.0]),
+                    },
+                },
+            ],
+        };
+
+        let emo_sig = VoiceRefSig {
+            f0: Some(118.0),
+            gender: Some(Gender::Male),
+            embedding: Some(vec![1.0, 0.0, 0.0]),
+        };
+
+        // Текущий сегмент [1.0, 3.0] и женский голос отсекаются; выбирается male_true_match.
+        let (picked, cos) = pool
+            .best_match_with_threshold(&emo_sig, 1.0, 3.0, 8.0, 0.42)
+            .expect("should match male anchor");
+        assert_eq!(picked.wav_path, PathBuf::from("male_true_match.wav"));
+        assert!((cos - 0.85).abs() < 1e-4);
+
+        // Слишком высокий порог отбрасывает совпадение.
+        assert!(pool.best_match_with_threshold(&emo_sig, 1.0, 3.0, 8.0, 0.90).is_none());
+    }
+
+    #[test]
+    fn test_build_composite_emo_ref_and_text() {
+        assert_eq!(
+            combine_composite_ref_text("First sentence.", Some("Second!")).as_deref(),
+            Some("First sentence. Second!")
+        );
+        assert_eq!(combine_composite_ref_text("First sentence.", None), None);
+        assert_eq!(combine_composite_ref_text("First sentence.", Some("   ")), None);
+
+        let dir = std::env::temp_dir().join(format!("dub-comp-{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a_path = dir.join("anchor.wav");
+        let e_path = dir.join("emo.wav");
+        let out_path = dir.join("comp.wav");
+
+        let sr = 44_100u32;
+        let anchor_s: Vec<f32> = (0..(sr as usize * 2))
+            .map(|i| 0.1 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let emo_s: Vec<f32> = (0..(sr as usize))
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin())
+            .collect();
+
+        media::write_pcm16_mono_wav(&a_path, &anchor_s, sr).unwrap();
+        media::write_pcm16_mono_wav(&e_path, &emo_s, sr).unwrap();
+        build_composite_emo_ref(&a_path, &e_path, &out_path, 250, sr).unwrap();
+
+        let (merged, merged_sr) = wavio::read_mono_f32(&out_path).unwrap();
+        assert_eq!(merged_sr, sr);
+        let expected_gap = ((sr as f64) * 0.25).round() as usize;
+        assert_eq!(merged.len(), anchor_s.len() + expected_gap + emo_s.len());
+        assert_eq!(merged[0], 0.0);
+        assert_eq!(merged[anchor_s.len() + expected_gap / 2], 0.0);
+        assert_eq!(merged[merged.len() - 1], 0.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

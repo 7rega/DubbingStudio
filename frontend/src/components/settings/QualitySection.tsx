@@ -7,6 +7,7 @@ import {
   Captions,
   Clock,
   Languages,
+  Layers,
   Mic2,
   Scissors,
   ShieldCheck,
@@ -35,6 +36,7 @@ export default function QualitySection() {
   const [speechRateOn, setSpeechRateOn] = useState(true);
   const [emoRefOn, setEmoRefOn] = useState(true);
   const [emoRefClean, setEmoRefClean] = useState(false);
+  const [emoRefComposite, setEmoRefComposite] = useState(false);
   const [smartRefTrimOn, setSmartRefTrimOn] = useState(true);
   const [pauseSqueezeOn, setPauseSqueezeOn] = useState(true);
   const [rubberbandStretchOn, setRubberbandStretchOn] = useState(false);
@@ -63,6 +65,7 @@ export default function QualitySection() {
         setSpeechRateOn(s.speech_rate_on !== "0");
         setEmoRefOn(s.emo_ref_on !== "0");
         setEmoRefClean(s.emo_ref_clean === "1");
+        setEmoRefComposite(s.emo_ref_composite === "1");
         setSmartRefTrimOn(s.smart_ref_trim !== "0");
         setPauseSqueezeOn(s.pause_squeeze_on !== "0");
         setRubberbandStretchOn(s.rubberband_stretch_on === "1");
@@ -125,39 +128,6 @@ export default function QualitySection() {
             busy={busyKey === "multitake"}
             onToggle={() => toggle("multitake", multitake, setMultitake)}
           />
-          <SettingSwitch
-            icon={ShieldCheck}
-            label={t("qc.voiceTitle", "Контроль голоса и пола (Voice QC)")}
-            hint={t("qc.voiceDesc", "авто-перегенерация при срыве пола (F0) или дрейфе тембра")}
-            tip={t("qc.voiceTip", "Проверять стабильность пола по F0 и схожесть тембра через WeSpeaker после синтеза каждой фразы")}
-            on={qcVoice}
-            busy={busyKey === "qc_voice"}
-            onToggle={() => toggle("qc_voice", qcVoice, setQcVoice)}
-          />
-          <AnimatePresence initial={false}>
-            {qcVoice && (
-              <motion.div
-                key="qc-voice-timbre-wrapper"
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: "auto", opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-                className="overflow-hidden !border-t-0"
-              >
-                <div className="border-t border-white/[0.06]">
-                  <SettingSwitch
-                    label={t("qc.voiceTimbreTitle", "Проверять схожесть тембра (WeSpeaker)")}
-                    hint={t("qc.voiceTimbreDesc", "отслеживать дрейф тембра (выкл — проверять только смену пола по F0)")}
-                    tip={t("qc.voiceTimbreTip", "Сверять эмбеддинг WeSpeaker с референсом. Отключите, если хотите ловить только смену пола без лишних повторов на характерных голосах.")}
-                    on={qcVoiceTimbre}
-                    nested
-                    busy={busyKey === "qc_voice_timbre"}
-                    onToggle={() => toggle("qc_voice_timbre", qcVoiceTimbre, setQcVoiceTimbre)}
-                  />
-                </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
         </div>
       </section>
 
@@ -293,6 +263,67 @@ export default function QualitySection() {
             on={rubberbandStretchOn}
             busy={busyKey === "rubberband_stretch_on"}
             onToggle={() => toggle("rubberband_stretch_on", rubberbandStretchOn, setRubberbandStretchOn)}
+          />
+        </div>
+      </section>
+
+      {/* Drama 3: контроль голоса и тембра */}
+      <section>
+        <div className={groupTitle}>{t("qc.groupDrama3", "Drama 3: контроль голоса и тембра")}</div>
+        <div className={groupCard}>
+          <SettingSwitch
+            icon={ShieldCheck}
+            label={t("qc.voiceTitle", "Контроль голоса и пола (Voice QC)")}
+            hint={t("qc.voiceDesc", "авто-перегенерация при срыве пола (F0) или дрейфе тембра")}
+            tip={t("qc.voiceTip", "Проверять стабильность пола по F0 и схожесть тембра через WeSpeaker после синтеза каждой фразы")}
+            on={qcVoice}
+            busy={busyKey === "qc_voice"}
+            onToggle={() => toggle("qc_voice", qcVoice, setQcVoice)}
+          />
+          <AnimatePresence initial={false}>
+            {qcVoice && (
+              <motion.div
+                key="qc-voice-timbre-wrapper"
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+                className="overflow-hidden !border-t-0"
+              >
+                <div className="border-t border-white/[0.06]">
+                  <SettingSwitch
+                    label={t("qc.voiceTimbreTitle", "Проверять схожесть тембра (WeSpeaker)")}
+                    hint={t("qc.voiceTimbreDesc", "отслеживать дрейф тембра (выкл — проверять только смену пола по F0)")}
+                    tip={t("qc.voiceTimbreTip", "Сверять эмбеддинг WeSpeaker с референсом. Отключите, если хотите ловить только смену пола без лишних повторов на характерных голосах.")}
+                    on={qcVoiceTimbre}
+                    nested
+                    busy={busyKey === "qc_voice_timbre"}
+                    onToggle={() => toggle("qc_voice_timbre", qcVoiceTimbre, setQcVoiceTimbre)}
+                  />
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+          <SettingSwitch
+            icon={Layers}
+            label={t("qc.emoRefCompositeTitle", "Композитный Emo-Ref (< 3.6 с)")}
+            hint={
+              emoRefOn
+                ? t("qc.emoRefCompositeDesc", "подклеивать длинный чистый якорь перед коротким Emo-Ref для удержания тембра")
+                : t("qc.emoRefCompositeDisabledHint", "недоступно при выключенном Emo-Ref")
+            }
+            tip={t(
+              "qc.emoRefCompositeTip",
+              "Только для Drama 3: если Emo-Ref короче 3.6 с, перед ним добавляется 4–7 с чистого референса того же голоса (по WeSpeaker + F0). Требует включённого Emo-Ref."
+            )}
+            on={emoRefComposite}
+            disabled={!emoRefOn}
+            busy={busyKey === "emo_ref_composite"}
+            onToggle={() => {
+              if (emoRefOn) {
+                toggle("emo_ref_composite", emoRefComposite, setEmoRefComposite);
+              }
+            }}
           />
         </div>
       </section>

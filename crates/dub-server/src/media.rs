@@ -1198,7 +1198,7 @@ pub fn find_smart_ref_bounds(samples: &[f32], sr: u32, target_cap: f64) -> (f64,
 }
 
 /// Записывает mono f32 сэмплы в 16-bit PCM WAV с указанной частотой `sample_rate`.
-fn write_pcm16_mono_wav(dst: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
+pub fn write_pcm16_mono_wav(dst: &Path, samples: &[f32], sample_rate: u32) -> Result<(), String> {
     let spec = hound::WavSpec {
         channels: 1,
         sample_rate,
