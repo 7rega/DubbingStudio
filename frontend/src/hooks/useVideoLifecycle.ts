@@ -65,6 +65,7 @@ export function useVideoLifecycle({
   const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const frameCallbackIdRef = useRef<number | null>(null);
   const isPlayingIntentRef = useRef(playing);
+  const prevPlayingRef = useRef(playing);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -380,6 +381,7 @@ export function useVideoLifecycle({
   useEffect(() => {
     if (!seekRequest || seekRequest.id === lastHandledSeekId.current) return;
     lastHandledSeekId.current = seekRequest.id;
+    desiredTimeRef.current = seekRequest.time;
 
     const v = videoRef.current;
     if (!v || v.readyState < 1) return;
@@ -392,10 +394,12 @@ export function useVideoLifecycle({
     }
   }, [seekRequest]);
 
-  // Requested time (scrubbing while paused)
+  // Requested time (scrubbing while paused; skip right when transitioning playing -> paused to avoid end-of-phrase jump)
   useEffect(() => {
+    const wasPlaying = prevPlayingRef.current;
+    prevPlayingRef.current = playing;
     const v = videoRef.current;
-    if (!v || v.readyState < 1 || playing) return;
+    if (!v || v.readyState < 1 || playing || wasPlaying) return;
 
     const target = clampTime(requestedTime, v.duration || requestedTime);
     if (Math.abs(v.currentTime - target) > 0.03 && !v.seeking) {

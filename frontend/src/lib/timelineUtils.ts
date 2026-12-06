@@ -119,3 +119,87 @@ export function computeVisibleTileRange(
   return { startTile, endTile, totalTiles };
 }
 
+export type TimeSegmentBounds = {
+  id: string;
+  start: number;
+  end: number;
+};
+
+/**
+ * Fast O(1)-amortized lookup of the active segment at timestamp `t` using the previous index hint.
+ * Falls back to binary search on sorted non-decreasing `start` times and linear scan when needed.
+ */
+export function findActiveSegmentIndex(
+  segments: ReadonlyArray<TimeSegmentBounds>,
+  t: number,
+  hintIdx = 0
+): number {
+  const n = segments.length;
+  if (n === 0 || !Number.isFinite(t)) return -1;
+
+  const matches = (idx: number) => {
+    const s = segments[idx];
+    return s !== undefined && t >= s.start && t < s.end;
+  };
+
+  if (hintIdx >= 0 && hintIdx < n) {
+    if (matches(hintIdx)) return hintIdx;
+    if (hintIdx + 1 < n && matches(hintIdx + 1)) return hintIdx + 1;
+    if (hintIdx - 1 >= 0 && matches(hintIdx - 1)) return hintIdx - 1;
+  }
+
+  let lo = 0;
+  let hi = n - 1;
+  let cand = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (segments[mid].start <= t) {
+      cand = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  if (cand >= 0) {
+    if (matches(cand)) return cand;
+    for (let i = cand - 1; i >= Math.max(0, cand - 8); i--) {
+      if (matches(i)) return i;
+    }
+  }
+
+  for (let i = 0; i < n; i++) {
+    if (matches(i)) return i;
+  }
+  return -1;
+}
+
+/**
+ * Computes visible ruler tick timestamps (in seconds) within the current scroll viewport + overscan.
+ */
+export function computeVisibleTimeTicks(
+  scrollLeft: number,
+  clientWidth: number,
+  zoom: number,
+  totalDuration: number,
+  stepSec = 5,
+  overscanPx = 400
+): number[] {
+  if (!Number.isFinite(totalDuration) || totalDuration < 0 || !Number.isFinite(zoom) || zoom <= 0 || stepSec <= 0) {
+    return [];
+  }
+  const safeScroll = Math.max(0, Number.isFinite(scrollLeft) ? scrollLeft : 0);
+  const safeWidth = Math.max(0, Number.isFinite(clientWidth) ? clientWidth : 0);
+  const minSec = Math.max(0, (safeScroll - overscanPx) / zoom);
+  const maxSec = Math.min(totalDuration, (safeScroll + safeWidth + overscanPx) / zoom);
+
+  const startStep = Math.floor(minSec / stepSec);
+  const endStep = Math.floor(maxSec / stepSec);
+  const ticks: number[] = [];
+  for (let k = startStep; k <= endStep; k++) {
+    const sec = k * stepSec;
+    if (sec >= 0 && sec <= totalDuration) ticks.push(sec);
+  }
+  return ticks;
+}
+

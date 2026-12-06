@@ -1,7 +1,7 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type Ref } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { motion } from "motion/react";
-import { Upload, Languages, AudioLines, Sparkles, ArrowRight, ShieldCheck, Download, Loader2, Trash2, Plus, Captions, Folder, FolderDown, ExternalLink, X, Undo2, Redo2, Settings, Settings2, Eye, EyeOff, Play, Pause, RotateCw, RotateCcw, RefreshCw, Square, Droplet, Check, HelpCircle, Music, Move, Minimize2, Maximize2, FileText, Users, Mic2, AlignLeft, AlignCenter, AlignRight, ChevronFirst, ChevronLast, ArrowLeftToLine, ArrowRightToLine, ChevronDown, ChevronUp, ScrollText, Clock, Keyboard, Save, ZoomIn, ZoomOut, Sliders, SlidersHorizontal, FolderOpen, Search, Volume2, Scissors, Link, VolumeX, Mic, MicOff, Disc, Layers, SkipBack, SkipForward, Magnet, Flame, Headphones, Bot } from "lucide-react";
+import { Upload, Languages, AudioLines, Sparkles, ArrowRight, ShieldCheck, Download, Loader2, Trash2, Plus, Captions, Folder, FolderDown, ExternalLink, X, Undo2, Redo2, Settings, Settings2, Eye, EyeOff, Play, Pause, RotateCw, RotateCcw, RefreshCw, Square, Droplet, Check, HelpCircle, Music, Move, Minimize2, Maximize2, FileText, Users, Mic2, AlignLeft, AlignCenter, AlignRight, ChevronFirst, ChevronLast, ArrowLeftToLine, ArrowRightToLine, ChevronDown, ScrollText, Keyboard, Save, ZoomIn, ZoomOut, Sliders, SlidersHorizontal, FolderOpen, Search, Volume2, Scissors, Link, VolumeX, Mic, MicOff, Disc, Layers, SkipBack, SkipForward, Magnet, Flame, Headphones, Bot } from "lucide-react";
 import { createPortal } from "react-dom";
 import { useFloatable, dockSlot } from "./lib/useFloatable";
 import { api, type Project, type SubStyle, type Capabilities, type SetupStatus, type SetupComponent, type Character, type Selection } from "./lib/api";
@@ -13,9 +13,12 @@ import ResourceMonitor from "./components/ResourceMonitor";
 import { AgentPanel } from "./components/AgentPanel";
 import BridgeHost from "./components/BridgeHost";
 import { PROJECT_CHANGED, type ChangeNotice } from "./lib/mcpBridge";
-import { HiggsContextMenu, type HiggsContextMenuState, stripHiggsTags } from "./components/HiggsTagMenu";
+import { stripHiggsTags } from "./components/HiggsTagMenu";
 import { useVideoLifecycle, type SeekRequest } from "./hooks/useVideoLifecycle";
-import { decimatePeaks, clampTime, computeFallbackPeaks } from "./lib/timelineUtils";
+import { decimatePeaks, clampTime, computeFallbackPeaks, computeVisibleTimeTicks } from "./lib/timelineUtils";
+import { usePlaybackStore } from "./lib/playbackStore";
+import { SubtitleListPane } from "./components/SubtitleListPane";
+import { TiledWaveformTrack, TimelinePlayhead, TimelineSegmentBlock, TimelineVocalDelimiter } from "./components/TimelineParts";
 import { longestMergeChain, mergeKey, releaseBoundaryAudio } from "./lib/regroup";
 import SettingsModal from "./components/settings/SettingsModal";
 import ModelsFolder from "./components/ModelsFolder";
@@ -2438,60 +2441,6 @@ function CanvasWaveform({
   );
 }
 
-type SvgWaveformProps = {
-  peaks: number[];
-  totalPx: number;
-  height: number;
-  color: string;
-  gain?: number;
-  className?: string;
-};
-
-const SvgWaveformTrack = memo(function SvgWaveformTrack({
-  peaks,
-  totalPx,
-  height,
-  color,
-  gain = 1,
-  className = "",
-}: SvgWaveformProps) {
-  const pathData = useMemo(() => {
-    const n = peaks.length;
-    if (!n || totalPx <= 0) return "";
-    const bw = totalPx / n;
-    // Step decimation for long tracks zoomed out (prevents redundant subpixel path vertices)
-    const step = bw < 1.5 ? Math.max(1, Math.round(1.5 / bw)) : 1;
-    const effectiveBw = bw * step;
-    const barW = Math.max(1.0, effectiveBw > 2 ? effectiveBw - 0.7 : effectiveBw);
-
-    let d = "";
-    for (let i = 0; i < n; i += step) {
-      const pk = peaks[i];
-      if (pk < 0.005) continue;
-      const boosted = Math.pow(Math.max(0, pk), 0.72) * gain;
-      const bh = Math.max(2, Math.min(height - 2, boosted * (height - 4)));
-      const x = (i / n) * totalPx;
-      const y = (height - bh) / 2;
-      d += `M${x.toFixed(1)},${y.toFixed(1)}h${barW.toFixed(1)}v${bh.toFixed(1)}h-${barW.toFixed(1)}Z `;
-    }
-    return d;
-  }, [peaks, totalPx, height, gain]);
-
-  if (!peaks.length || totalPx <= 0) return null;
-
-  return (
-    <svg
-      width={totalPx}
-      height={height}
-      className={`block pointer-events-none w-full h-full ${className}`}
-    >
-      <path d={pathData} fill={color} opacity={0.88} />
-    </svg>
-  );
-});
-
-
-
 function WaveformTimeline({
   pid,
   duration,
@@ -2888,74 +2837,6 @@ function ShortcutsHelp({ onClose }: { onClose: () => void }) {
   );
 }
 
-const HAS_FIELD_SIZING = typeof CSS !== "undefined" && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
-
-function AutoGrowTextarea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement> & { onSplit?: (el: HTMLTextAreaElement) => void }) {
-  const ref = useRef<HTMLTextAreaElement>(null);
-  const [menuState, setMenuState] = useState<HiggsContextMenuState | null>(null);
-
-  useLayoutEffect(() => {
-    if (HAS_FIELD_SIZING) return;
-    const el = ref.current;
-    if (!el) return;
-    el.style.height = "auto";                       // сброс, чтобы уметь и уменьшаться
-    el.style.height = `${el.scrollHeight + 2}px`;   // +2 — бордеры, иначе появляется скролл на 1px
-  }, [props.value]);
-
-  const handleContextMenu = (e: React.MouseEvent<HTMLTextAreaElement>) => {
-    e.preventDefault();
-    e.stopPropagation();
-    const el = e.currentTarget;
-    const pos = el.selectionStart ?? el.value.length;
-    setMenuState({
-      x: e.clientX,
-      y: e.clientY,
-      targetInput: el,
-      cursorPos: pos,
-      onInsert: (newText) => {
-        if (props.onChange) {
-          const nativeSetter = Object.getOwnPropertyDescriptor(
-            window.HTMLTextAreaElement.prototype,
-            "value"
-          )?.set;
-          if (nativeSetter) {
-            nativeSetter.call(el, newText);
-          } else {
-            el.value = newText;
-          }
-          const event = new Event("input", { bubbles: true });
-          el.dispatchEvent(event);
-        }
-      },
-      onSplit: () => {
-        if (props.onSplit) {
-          props.onSplit(el);
-        }
-      },
-    });
-  };
-
-  const { onSplit, ...textareaProps } = props;
-
-  return (
-    <>
-      <textarea
-        ref={ref}
-        rows={1}
-        {...textareaProps}
-        style={{ ...(HAS_FIELD_SIZING ? { fieldSizing: "content" as any } : {}), ...textareaProps.style }}
-        onContextMenu={(e) => {
-          handleContextMenu(e);
-          if (props.onContextMenu) props.onContextMenu(e);
-        }}
-      />
-      {menuState && (
-        <HiggsContextMenu state={menuState} onClose={() => setMenuState(null)} />
-      )}
-    </>
-  );
-}
-
 // Кастинг персонажей (#115): Кинопоиск-style сетка карточек. Аватар (кадр из видео) сверху, поля снизу:
 // имя, пол (бейдж), «характер речи» (уходит в Гемму как speech_note), голос дубляжа (селект из библиотеки),
 // счётчик реплик. Правки локальные -> «Применить кастинг» POST /casting. База актёров переживает язык/проект.
@@ -3176,7 +3057,6 @@ const SPK_BG_COLORS = [
 function MultiTrackTimeline({
   pid,
   duration,
-  scrub,
   segments,
   playing,
   onSeek,
@@ -3190,7 +3070,6 @@ function MultiTrackTimeline({
 }: {
   pid: string;
   duration: number;
-  scrub: number;
   segments: Project["segments"];
   playing: boolean;
   onSeek: (t: number) => void;
@@ -3202,16 +3081,22 @@ function MultiTrackTimeline({
   activeTtsEngine?: string;
   isHighTemp?: boolean;
 }) {
+  const activeSegId = usePlaybackStore((s) => s.activeSegId);
   const containerRef = useRef<HTMLDivElement>(null);
   const trackRef = useRef<HTMLDivElement>(null);
   const isTimelineDragging = useRef(false);
   const pendingTimelineSeek = useRef<number | null>(null);
   const timelineSeekFrame = useRef<number | null>(null);
+  const scrollFrameRef = useRef<number | null>(null);
   useEffect(
     () => () => {
       if (timelineSeekFrame.current != null) {
         cancelAnimationFrame(timelineSeekFrame.current);
         timelineSeekFrame.current = null;
+      }
+      if (scrollFrameRef.current != null) {
+        cancelAnimationFrame(scrollFrameRef.current);
+        scrollFrameRef.current = null;
       }
     },
     []
@@ -3287,16 +3172,18 @@ function MultiTrackTimeline({
     return map;
   }, [segments]);
 
-  const lane0Count = segments.filter((s) => (segmentLanes[s.id] ?? 0) === 0).length;
-  const lane1Count = segments.filter((s) => (segmentLanes[s.id] ?? 0) === 1).length;
-
-  // Auto-scroll follow playhead during playback
-  useEffect(() => {
-    if (!containerRef.current || !playing) return;
-    const playheadPx = scrub * zoom;
-    const halfWidth = containerRef.current.clientWidth / 2;
-    containerRef.current.scrollLeft = Math.max(0, playheadPx - halfWidth);
-  }, [scrub, playing, zoom]);
+  const { lane0Count, lane1Count, segmentIndexMap } = useMemo(() => {
+    let l0 = 0;
+    let l1 = 0;
+    const idxMap = new Map<string, number>();
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i];
+      idxMap.set(s.id, i + 1);
+      if ((segmentLanes[s.id] ?? 0) === 0) l0++;
+      else l1++;
+    }
+    return { lane0Count: l0, lane1Count: l1, segmentIndexMap: idxMap };
+  }, [segments, segmentLanes]);
 
   const handleWheel = (e: React.WheelEvent) => {
     if (e.ctrlKey || e.metaKey) {
@@ -3351,14 +3238,45 @@ function MultiTrackTimeline({
   const [rawPeaksBgm, setRawPeaksBgm] = useState<number[]>([]);
   const [rawPeaksDub, setRawPeaksDub] = useState<number[]>([]);
 
-  // Viewport Culling: отслеживаем видимую область скролла таймлайна
+  // Viewport Culling: отслеживаем видимую область скролла таймлайна с порогом 300px (без лишних ре-рендеров на каждый пиксель)
   const [timelineScrollLeft, setTimelineScrollLeft] = useState(0);
   const [timelineClientWidth, setTimelineClientWidth] = useState(1200);
+  const committedScrollRef = useRef(0);
+  const committedWidthRef = useRef(1200);
 
-  const handleTimelineScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    setTimelineScrollLeft(e.currentTarget.scrollLeft);
-    setTimelineClientWidth(e.currentTarget.clientWidth);
-  };
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const syncWidth = () => {
+      const w = el.clientWidth || 1200;
+      if (w !== committedWidthRef.current) {
+        committedWidthRef.current = w;
+        setTimelineClientWidth(w);
+      }
+    };
+    syncWidth();
+    const ro = new ResizeObserver(syncWidth);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const handleTimelineScroll = useCallback((e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    if (scrollFrameRef.current != null) return;
+    scrollFrameRef.current = requestAnimationFrame(() => {
+      scrollFrameRef.current = null;
+      const nextScroll = el.scrollLeft;
+      const nextWidth = el.clientWidth || 1200;
+      if (Math.abs(nextScroll - committedScrollRef.current) >= 300) {
+        committedScrollRef.current = nextScroll;
+        setTimelineScrollLeft(nextScroll);
+      }
+      if (nextWidth !== committedWidthRef.current) {
+        committedWidthRef.current = nextWidth;
+        setTimelineClientWidth(nextWidth);
+      }
+    });
+  }, []);
 
   // Viewport Culling: отбираем только плашки субтитров в пределах видимости (±1500px запас)
   const visibleSegments = useMemo(() => {
@@ -3369,10 +3287,15 @@ function MultiTrackTimeline({
       return (
         (seg.end >= viewStartT && seg.start <= viewEndT) ||
         seg.id === draggingSeg?.id ||
-        (scrub >= seg.start && scrub <= seg.end)
+        seg.id === activeSegId
       );
     });
-  }, [segments, timelineScrollLeft, timelineClientWidth, zoom, total, draggingSeg?.id, scrub]);
+  }, [segments, timelineScrollLeft, timelineClientWidth, zoom, total, draggingSeg?.id, activeSegId]);
+
+  const visibleTimeTicks = useMemo(
+    () => computeVisibleTimeTicks(timelineScrollLeft, timelineClientWidth, zoom, total, 5, 600),
+    [timelineScrollLeft, timelineClientWidth, zoom, total]
+  );
 
   useEffect(() => {
     let active = true;
@@ -3739,10 +3662,43 @@ function MultiTrackTimeline({
     });
   };
 
-  // Pure hardware-accelerated single-path SVG waveform (memoized, 0ms latency, zero redraws on playback)
+  const pointerDownSegRef = useRef(handlePointerDown);
+  pointerDownSegRef.current = handlePointerDown;
+  const pointerMoveSegRef = useRef(handlePointerMove);
+  pointerMoveSegRef.current = handlePointerMove;
+  const pointerUpSegRef = useRef(handlePointerUp);
+  pointerUpSegRef.current = handlePointerUp;
+
+  const onPointerDownSeg = useCallback(
+    (
+      e: React.PointerEvent,
+      seg: Project["segments"][number],
+      type: "move" | "resize-left" | "resize-right",
+      lane: number
+    ) => pointerDownSegRef.current(e, seg, type, lane),
+    []
+  );
+  const onPointerMoveSeg = useCallback((e: React.PointerEvent) => pointerMoveSegRef.current(e), []);
+  const onPointerUpSeg = useCallback((e: React.PointerEvent) => pointerUpSegRef.current(e), []);
+  const onContextMenuSeg = useCallback((e: React.MouseEvent, seg: Project["segments"][number]) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setContextMenu({ x: e.clientX, y: e.clientY, tAt: seg.start, seg });
+  }, []);
+
+  // Tiled SVG waveform (renders only visible 2000px tiles within viewport)
   const renderWaveform = (peaks: number[], color: string, h: number) => {
     if (!peaks.length || totalPx <= 0) return null;
-    return <SvgWaveformTrack peaks={peaks} totalPx={totalPx} height={h} color={color} />;
+    return (
+      <TiledWaveformTrack
+        peaks={peaks}
+        totalPx={totalPx}
+        height={h}
+        color={color}
+        scrollLeft={timelineScrollLeft}
+        clientWidth={timelineClientWidth}
+      />
+    );
   };
   return (
     <div className="flex flex-col gap-1.5 w-full select-none">
@@ -3889,19 +3845,15 @@ function MultiTrackTimeline({
           <div ref={trackRef} className="relative h-full" style={{ width: `${totalPx}px` }}>
             {/* Top Time Ruler (22px) */}
             <div className="h-[22px] border-b border-[var(--color-border)] relative pointer-events-none">
-              {Array.from({ length: Math.ceil(total / 5) + 1 }).map((_, i) => {
-                const sec = i * 5;
-                if (sec > total) return null;
-                return (
-                  <div
-                    key={sec}
-                    className="absolute top-0 bottom-0 flex items-center border-l border-[var(--color-border)]/60 pl-1 text-[9px] mono text-[var(--color-muted)]/70 font-semibold"
-                    style={{ left: `${sec * zoom}px` }}
-                  >
-                    {fmtTime(sec)}
-                  </div>
-                );
-              })}
+              {visibleTimeTicks.map((sec) => (
+                <div
+                  key={sec}
+                  className="absolute top-0 bottom-0 flex items-center border-l border-[var(--color-border)]/60 pl-1 text-[9px] mono text-[var(--color-muted)]/70 font-semibold"
+                  style={{ left: `${sec * zoom}px` }}
+                >
+                  {fmtTime(sec)}
+                </div>
+              ))}
             </div>
 
             {/* Track 1: 🎙️ Дубляж Canvas (48px) */}
@@ -3923,27 +3875,13 @@ function MultiTrackTimeline({
                   const sx = s.start * zoom;
                   const ex = s.end * zoom;
                   const sw = Math.max(2, ex - sx);
-                  const isAct = scrub >= s.start && scrub <= s.end;
                   return (
-                    <div
+                    <TimelineVocalDelimiter
                       key={"vseg-" + s.id}
-                      className="absolute top-0 bottom-0 pointer-events-none"
-                      style={{ left: `${sx}px`, width: `${sw}px` }}
-                    >
-                      <div
-                        className="absolute inset-0 transition-opacity"
-                        style={{
-                          backgroundColor: "#06b6d4",
-                          opacity: isAct ? 0.22 : 0.08,
-                        }}
-                      />
-                      <div className="absolute left-0 top-0 bottom-0 border-l border-dashed border-cyan-400/70">
-                        <div className="w-[3px] h-[5px] -ml-[1px] bg-cyan-400/95" />
-                      </div>
-                      <div className="absolute right-0 top-0 bottom-0 border-r border-dashed border-cyan-400/70">
-                        <div className="w-[3px] h-[5px] -mr-[1px] absolute bottom-0 bg-cyan-400/95" />
-                      </div>
-                    </div>
+                      leftPx={sx}
+                      widthPx={sw}
+                      isActive={s.id === activeSegId}
+                    />
                   );
                 })}
               </div>
@@ -3956,197 +3894,43 @@ function MultiTrackTimeline({
 
               {visibleSegments.map((seg) => {
                 const leftPx = seg.start * zoom;
-                const rawWidthPx = (seg.end - seg.start) * zoom;
-                const widthPx = Math.max(14, rawWidthPx);
-                const isActive = scrub >= seg.start && scrub <= seg.end;
+                const widthPx = Math.max(14, (seg.end - seg.start) * zoom);
                 const spkNum = parseInt(seg.speaker ?? "0", 10) || 0;
                 const spkClass = SPK_BG_COLORS[spkNum % SPK_BG_COLORS.length];
-                const isCompact = widthPx < 55;
-                const isTiny = widthPx < 30;
                 const lane = segmentLanes[seg.id] ?? 0;
                 const topPx = lane === 0 ? 4 : 48;
-
-                const isRegen = Boolean(seg.extra?.regenerated);
-
-                // Индикаторы донора / кастомного голоса и ручных параметров звука
-                const segTemp = typeof seg.temp === "number" ? seg.temp : (seg.extra && typeof seg.extra.temp === "number" ? seg.extra.temp : undefined);
-                const hasCustomTemp = segTemp !== undefined;
-                const segVol = typeof seg.volume === "number" ? seg.volume : (seg.extra && typeof seg.extra.volume === "number" ? seg.extra.volume : 100);
-                const hasCustomVol = segVol !== 100;
-                const hasCustomAudio = hasCustomTemp || hasCustomVol;
-
-                const isDonor = Boolean(seg.voice && (seg.voice.startsWith("donor:") || seg.voice.startsWith("clone:")));
-                const hasCustomVoice = Boolean(seg.voice && seg.voice.trim() !== "");
+                const phraseNum = segmentIndexMap.get(seg.id) ?? seg.id;
 
                 let donorNum: string | number | null = null;
-                if (isDonor && seg.voice) {
+                if (seg.voice && (seg.voice.startsWith("donor:") || seg.voice.startsWith("clone:"))) {
                   const donorKey = seg.voice.replace(/^(donor|clone):/, "");
-                  const dIdx = segments.findIndex((s) => s.id === donorKey);
-                  donorNum = dIdx !== -1 ? dIdx + 1 : donorKey;
+                  donorNum = segmentIndexMap.get(donorKey) ?? donorKey;
                 }
-
-                // Цветовая окантовка и подсветка плашки на таймлайне
-                let borderStyleClass = "border border-white/20";
-                let shadowStyleClass = "";
-
-                if (hasCustomVoice && hasCustomAudio) {
-                  // И донор, и ручные параметры (температура / громкость)
-                  borderStyleClass = "border-2 border-purple-400 border-t-[3px] border-t-amber-400";
-                  shadowStyleClass = "shadow-[inset_0_3px_6px_rgba(245,158,11,0.5),inset_0_0_8px_rgba(168,85,247,0.35)]";
-                } else if (hasCustomVoice) {
-                  // Только донор / кастомный голос: неоново-фиолетовая окантовка
-                  borderStyleClass = "border-2 border-purple-400";
-                  shadowStyleClass = "shadow-[inset_0_0_8px_rgba(168,85,247,0.45)]";
-                } else if (hasCustomAudio) {
-                  // Только ручные параметры: огненно-оранжевая окантовка
-                  borderStyleClass = "border-2 border-amber-400";
-                  shadowStyleClass = "shadow-[inset_0_0_8px_rgba(245,158,11,0.45)]";
-                } else if (isRegen) {
-                  borderStyleClass = "border-t-[3px] border-t-emerald-400";
-                  shadowStyleClass = "shadow-[inset_0_3px_8px_rgba(52,211,153,0.35)]";
-                }
-
-                if (isRegen && (hasCustomVoice || hasCustomAudio)) {
-                  borderStyleClass += " border-b-[3px] border-b-emerald-400";
-                }
-
-                // Информативный тултип при наведении на плашку
-                const segIdx = segments.findIndex((s) => s.id === seg.id);
-                const phraseNum = segIdx !== -1 ? segIdx + 1 : seg.id;
-                const tooltipParts: string[] = [`Фраза #${phraseNum}`];
-                if (seg.speaker != null) tooltipParts.push(`Спикер: ${seg.speaker}`);
-                if (isDonor && donorNum != null) {
-                  tooltipParts.push(`🧬 Донор: #${donorNum}`);
-                } else if (hasCustomVoice) {
-                  tooltipParts.push(`🎙️ Голос: ${seg.voice}`);
-                }
-                if (hasCustomTemp) {
-                  tooltipParts.push(`🔥 Температура: ${segTemp}`);
-                }
-                if (hasCustomVol) {
-                  tooltipParts.push(`🔊 Громкость: ${segVol}%`);
-                }
-                if (isRegen) {
-                  tooltipParts.push(`✨ Перегенерирована`);
-                }
-                if (seg.tgt_text) {
-                  tooltipParts.push(`«${seg.tgt_text}»`);
-                }
-                const blockTitle = tooltipParts.join(" | ");
 
                 return (
-                  <div
+                  <TimelineSegmentBlock
                     key={seg.id}
-                    data-seg-block="true"
-                    style={{ left: `${leftPx}px`, width: `${widthPx}px`, top: `${topPx}px` }}
-                    onPointerDown={(e) => handlePointerDown(e, seg, "move", lane)}
-                    onPointerMove={handlePointerMove}
-                    onPointerUp={handlePointerUp}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setContextMenu({ x: e.clientX, y: e.clientY, tAt: seg.start, seg });
-                    }}
-                    title={blockTitle}
-                    className={`group/seg absolute h-[36px] rounded-md flex items-center justify-between text-[11px] cursor-grab active:cursor-grabbing transition-all overflow-hidden ${spkClass} ${borderStyleClass} ${shadowStyleClass} ${
-                      isActive ? "ring-2 ring-[var(--color-accent)] brightness-125 z-10 scale-[1.01]" : ""
-                    }`}
-                  >
-                    {/* Left Trim Handle (sleek micro-handle on hover) */}
-                    <div
-                      onPointerDown={(e) => handlePointerDown(e, seg, "resize-left", lane)}
-                      className="w-1.5 h-full hover:w-2.5 bg-white/10 hover:bg-[var(--color-accent)] cursor-col-resize shrink-0 transition-all z-10"
-                      title="Изменить начало (Drag to Trim)"
-                    />
-
-                    {/* Content: Play Button + Text + Badges */}
-                    <div className="flex items-center gap-1 min-w-0 flex-1 px-1 overflow-hidden pointer-events-none">
-                      {!isTiny && (
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onPlaySeg(seg);
-                          }}
-                          title="Прослушать фразу"
-                          className="p-1 rounded bg-[var(--color-accent)] text-[var(--color-on-accent)] shrink-0 hover:scale-105 transition-transform pointer-events-auto"
-                        >
-                          <Play size={9} fill="currentColor" />
-                        </button>
-                      )}
-                      {seg.speaker != null && (
-                        <span
-                          title={`Спикер: ${seg.speaker}`}
-                          className={`mono px-1 py-0.5 rounded bg-black/50 text-white font-bold shrink-0 shadow-sm ${
-                            isCompact ? "text-[8px] px-0.5" : "text-[8.5px]"
-                          }`}
-                        >
-                          {isCompact ? `S${seg.speaker}` : `SPK ${seg.speaker}`}
-                        </span>
-                      )}
-                      {(!seg.dirty && Boolean(seg.ckpt)) && (
-                        <span
-                          title="Озвучено"
-                          className={`mono rounded bg-emerald-950/90 text-emerald-300 border border-emerald-500/50 font-bold shrink-0 shadow-sm flex items-center justify-center ${
-                            isCompact ? "p-0.5" : "px-1 py-0.5"
-                          }`}
-                        >
-                          <Check size={8} strokeWidth={3} className="text-emerald-400" />
-                        </span>
-                      )}
-                      {isDonor && (
-                        <span
-                          title={`Донорский голос: #${donorNum ?? ""}`}
-                          className="mono text-[8px] px-1 py-0.2 rounded bg-purple-950/90 text-purple-200 border border-purple-400/60 font-bold shrink-0 shadow-sm"
-                        >
-                          🧬{donorNum ? `#${donorNum}` : ""}
-                        </span>
-                      )}
-                      {hasCustomTemp && (
-                        <span
-                          title={`Температура / экспрессия: ${segTemp}`}
-                          className="mono text-[8px] px-1 py-0.2 rounded bg-amber-950/90 text-amber-200 border border-amber-400/60 font-bold shrink-0 shadow-sm"
-                        >
-                          🔥{segTemp}
-                        </span>
-                      )}
-                      {hasCustomVol && (
-                        <span
-                          title={`Громкость фразы: ${segVol}%`}
-                          className={`mono text-[8px] px-1 py-0.2 rounded font-bold shrink-0 shadow-sm ${
-                            segVol < 100
-                              ? "bg-amber-950/90 text-amber-300 border border-amber-500/50"
-                              : "bg-emerald-950/90 text-emerald-300 border border-emerald-500/50"
-                          }`}
-                        >
-                          {segVol}%
-                        </span>
-                      )}
-                      {!isTiny && (
-                        <span className="font-medium truncate text-[11px] flex-1 leading-snug text-white drop-shadow-sm">
-                          {seg.tgt_text || seg.src_text}
-                        </span>
-                      )}
-                    </div>
-
-                    {/* Right Trim Handle */}
-                    <div
-                      onPointerDown={(e) => handlePointerDown(e, seg, "resize-right", lane)}
-                      className="w-1.5 h-full hover:w-2.5 bg-white/10 hover:bg-[var(--color-accent)] cursor-col-resize shrink-0 transition-all z-10"
-                      title="Изменить конец (Drag to Trim)"
-                    />
-                  </div>
+                    seg={seg}
+                    phraseNum={phraseNum}
+                    donorNum={donorNum}
+                    leftPx={leftPx}
+                    widthPx={widthPx}
+                    topPx={topPx}
+                    lane={lane}
+                    isActive={seg.id === activeSegId}
+                    spkClass={spkClass}
+                    onPointerDownSeg={onPointerDownSeg}
+                    onPointerMoveSeg={onPointerMoveSeg}
+                    onPointerUpSeg={onPointerUpSeg}
+                    onContextMenuSeg={onContextMenuSeg}
+                    onPlaySeg={onPlaySeg}
+                  />
                 );
               })}
             </div>
 
-            {/* Vertical Golden Playhead Line across all 4 tracks */}
-            <div
-              className="absolute top-0 bottom-0 w-0.5 bg-amber-300 z-30 pointer-events-none shadow-[0_0_10px_rgba(251,191,36,0.9)]"
-              style={{ transform: `translate3d(${scrub * zoom}px, 0, 0)` }}
-            >
-              <div className="w-3 h-3 -ml-1.25 -top-0 bg-amber-400 rounded-b-sm shadow-md" />
-            </div>
+            {/* Vertical Golden Playhead Line across all 4 tracks (DOM-driven, 0 React re-renders) */}
+            <TimelinePlayhead zoom={zoom} playing={playing} scrollContainerRef={containerRef} />
           </div>
         </div>
       </div>
@@ -4494,286 +4278,320 @@ function parseSrtAssText(content: string): { start: number; end: number; speaker
   return results.sort((a, b) => a.start - b.start);
 }
 
-interface SubtitleCardProps {
-  seg: Project["segments"][number];
-  idx: number;
-  totalSegs: number;
-  on: boolean;
-  isRegen: boolean;
-  isSelected: boolean;
-  isRegenerating: boolean;
-  isSolo: boolean;
-  isAnyRegen: boolean;
-  speakers: string[];
-  donorDisplayNum: string | number | null;
-  fmtT: (s: number) => string;
-  activeRef?: Ref<HTMLDivElement>;
-  onScrub: (start: number) => void;
-  onMoveUp: () => void;
-  onMoveDown: () => void;
-  onToggleSelect: () => void;
-  onVoiceMenu: (rect: DOMRect) => void;
-  onPlay: () => void;
-  onPlaySolo: () => void;
-  onRegen: () => void;
-  onKeep: () => void;
-  onHide: () => void;
-  onDel: () => void;
-  onPatchText: (val: string) => void;
-  onPersistText: (val: string) => void;
-  onSplitAtTextCursor: (textarea: HTMLTextAreaElement) => void;
-  onTimingBlur: (field: "start" | "end", val: number) => void;
-  onSpeakerChange: (val: string) => void;
-}
+const ScrubRangeSlider = memo(function ScrubRangeSlider({
+  duration,
+  onSeek,
+  className,
+}: {
+  duration: number;
+  onSeek: (t: number) => void;
+  className: string;
+}) {
+  const scrub = usePlaybackStore((s) => s.scrub);
+  return (
+    <input
+      type="range"
+      min={0}
+      max={Math.max(0.1, duration)}
+      step={0.05}
+      value={Math.min(scrub, duration)}
+      onChange={(e) => onSeek(parseFloat(e.target.value))}
+      className={className}
+    />
+  );
+});
 
-const SubtitleCard = memo(function SubtitleCard({
-  seg,
-  idx,
-  totalSegs,
-  on,
-  isRegen,
-  isSelected,
-  isRegenerating,
-  isSolo,
-  isAnyRegen,
-  speakers,
-  donorDisplayNum,
-  fmtT,
-  activeRef,
-  onScrub,
-  onMoveUp,
-  onMoveDown,
-  onToggleSelect,
-  onVoiceMenu,
-  onPlay,
-  onPlaySolo,
-  onRegen,
-  onKeep,
-  onHide,
-  onDel,
-  onPatchText,
-  onPersistText,
-  onSplitAtTextCursor,
-  onTimingBlur,
-  onSpeakerChange,
-}: SubtitleCardProps) {
+const ScrubTimecode = memo(function ScrubTimecode({
+  duration,
+  showMillis = false,
+  className,
+  sepClassName = "",
+  totalClassName = "",
+}: {
+  duration: number;
+  showMillis?: boolean;
+  className: string;
+  sepClassName?: string;
+  totalClassName?: string;
+}) {
+  const scrub = usePlaybackStore((s) => s.scrub);
+  const formattedScrub = showMillis
+    ? `${Math.floor(scrub / 60)}:${String(Math.floor(scrub % 60)).padStart(2, "0")}.${String(Math.floor((scrub % 1) * 1000)).padStart(3, "0")}`
+    : `${Math.floor(scrub / 60)}:${String(Math.floor(scrub % 60)).padStart(2, "0")}.${Math.floor((scrub % 1) * 10)}`;
+  const formattedTotal = `${Math.floor(duration / 60)}:${String(Math.floor(duration % 60)).padStart(2, "0")}`;
+
+  return (
+    <div className={className}>
+      <span className="text-[var(--color-accent)] font-semibold">{formattedScrub}</span>
+      {sepClassName ? (
+        <>
+          <span className={sepClassName}>/</span>
+          <span className={totalClassName}>{formattedTotal}</span>
+        </>
+      ) : (
+        <span className={totalClassName}>{` / ${formattedTotal}`}</span>
+      )}
+    </div>
+  );
+});
+
+const ScrubStepButton = memo(function ScrubStepButton({
+  delta,
+  duration,
+  onSeek,
+  title,
+  className,
+  children,
+}: {
+  delta: number;
+  duration: number;
+  onSeek: (t: number) => void;
+  title: string;
+  className: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={() => {
+        const cur = usePlaybackStore.getState().scrub;
+        onSeek(Math.max(0, Math.min(duration, cur + delta)));
+      }}
+      title={title}
+      className={className}
+    >
+      {children}
+    </button>
+  );
+});
+
+const BlurLaneContent = memo(function BlurLaneContent({
+  visible,
+  p,
+  blurAll,
+  setBlurAll,
+  selBlur,
+  setSelBlur,
+  selBlurs,
+  setSelBlurs,
+  blurSigmaDraft,
+  setBlurSigmaDraft,
+  onSeek,
+  branch,
+  bulkDelIdx,
+}: {
+  visible: boolean;
+  p: Project;
+  blurAll: boolean;
+  setBlurAll: (v: boolean) => void;
+  selBlur: number | null;
+  setSelBlur: (i: number | null) => void;
+  selBlurs: Set<number>;
+  setSelBlurs: React.Dispatch<React.SetStateAction<Set<number>>>;
+  blurSigmaDraft: number | null;
+  setBlurSigmaDraft: (v: number | null) => void;
+  onSeek: (t: number) => void;
+  branch: (op: string, extra?: Record<string, unknown>) => Promise<Project | null>;
+  bulkDelIdx: (op: "del_titles" | "del_blurs", idxs: Set<number>, clear: () => void) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const frameScrub = usePlaybackStore((s) => (visible && !blurAll ? s.scrub : 0));
+
+  return (
+    <div className={visible ? "space-y-2" : "hidden"}>
+      <Toggle label={t("blur.on")} on={p.render.blur} onClick={() => branch("blur_enable", { on: !p.render.blur })} />
+      {p.render.blur && (
+        <div className="py-1">
+          <div className="flex items-center justify-between mb-1">
+            <span className="mono text-[10px] text-[var(--color-muted)]">{t("editor.blurStrength")}</span>
+            <span className="mono text-[10px] text-[var(--color-text)] font-semibold">{blurSigmaDraft ?? p.render.blur_sigma ?? 60} σ</span>
+          </div>
+          <input
+            type="range"
+            min={5}
+            max={150}
+            step={5}
+            value={blurSigmaDraft ?? p.render.blur_sigma ?? 60}
+            onChange={(e) => setBlurSigmaDraft(parseInt(e.target.value))}
+            onPointerUp={async () => {
+              if (blurSigmaDraft != null) {
+                await branch("blur_enable", { on: p.render.blur, sigma: blurSigmaDraft });
+                setBlurSigmaDraft(null);
+              }
+            }}
+            className="w-full accent-[var(--color-accent)] cursor-pointer"
+          />
+        </div>
+      )}
+      <div className={p.render.blur ? "" : "opacity-40 pointer-events-none"}>
+        <div className="flex items-center justify-between mt-2 mb-1.5">
+          <span className="mono text-[10px] text-[var(--color-muted)]">{blurAll ? `${t("blur.all")} · ${(p.captions.blur_boxes || []).length}` : t("blur.frame")}</span>
+          <button onClick={() => setBlurAll(!blurAll)} className="mono text-[10px] text-[var(--color-accent)] hover:underline">
+            {blurAll ? t("blur.frame") : `${t("blur.all")} (${(p.captions.blur_boxes || []).length})`}
+          </button>
+        </div>
+        {(p.captions.blur_boxes || []).length > 0 && (
+          <div className="flex items-center gap-1.5 mb-1.5">
+            <button onClick={() => setSelBlurs((prev) => prev.size === (p.captions.blur_boxes || []).length ? new Set() : new Set((p.captions.blur_boxes || []).map((_, i) => i)))}
+              className="px-2 py-0.5 rounded-md text-[11px] border border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-muted)] hover:text-[var(--color-text)] hover:border-[var(--color-accent)] transition-colors">{t("sel.all")}</button>
+            {selBlurs.size > 0 && (<>
+              <span className="text-[11px] text-[var(--color-muted)]">{selBlurs.size} {t("sel.count")}</span>
+              <button onClick={() => bulkDelIdx("del_blurs", selBlurs, () => setSelBlurs(new Set()))}
+                className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-[var(--color-surface-2)] hover:text-[#ef4444] transition-colors"><Trash2 size={12} /></button>
+            </>)}
+          </div>
+        )}
+        <div className="space-y-1 max-h-[46vh] overflow-y-auto pr-1">
+          {(p.captions.blur_boxes || []).map((b, i) => ({ b, i }))
+            .filter(({ b }) => blurAll || (frameScrub >= b.t0 - 0.6 && frameScrub <= b.t1 + 0.4))
+            .map(({ b, i }) => (
+              <div key={i} onClick={() => { setSelBlur(i); onSeek(Math.max(b.t0, 0)); }}
+                className={`flex items-center gap-2 mono text-[10px] rounded px-2 py-1 cursor-pointer transition-colors ${selBlur === i ? "bg-[color-mix(in_oklab,var(--color-accent)_18%,transparent)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]" : "text-[var(--color-muted)] bg-[var(--color-surface-2)]/40 hover:text-[var(--color-text)]"} ${b.hidden ? "opacity-50" : ""} ${selBlurs.has(i) ? "ring-1 ring-[var(--color-accent)]" : ""}`}>
+                <button onClick={(e) => { e.stopPropagation(); setSelBlurs((prev) => { const n = new Set(prev); n.has(i) ? n.delete(i) : n.add(i); return n; }); }}
+                  className={`grid place-items-center w-3.5 h-3.5 rounded-sm shrink-0 border transition-colors ${selBlurs.has(i) ? "bg-[var(--color-accent)] border-[var(--color-accent)] text-[var(--color-on-accent)]" : "border-[var(--color-border)] hover:border-[var(--color-accent)]"}`}>{selBlurs.has(i) && <Check size={9} />}</button>
+                <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, hidden: !b.hidden }); }}
+                  title={b.hidden ? t("blur.show") : t("blur.hide")}
+                  className="shrink-0 hover:text-[var(--color-accent)] transition-colors">{b.hidden ? <EyeOff size={12} /> : <Eye size={12} />}</button>
+                <span className="flex-1 truncate">#{i + 1} · {b.w}×{b.h} · {fmtT(b.t0)}{b.hidden ? ` · ${t("blur.off")}` : ""}</span>
+                {b.fill && (
+                  <input type="color" value={b.fill} onClick={(e) => e.stopPropagation()}
+                    onChange={(e) => { e.stopPropagation(); branch("blur", { idx: i, fill: e.target.value }); }}
+                    title={t("blur.fillColor")} className="w-4 h-4 shrink-0 p-0 border-0 bg-transparent rounded cursor-pointer" />
+                )}
+                <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, fill: b.fill ? null : "#000000" }); }}
+                  title={b.fill ? t("blur.modeFill") : t("blur.modeBlur")}
+                  className="shrink-0 hover:text-[var(--color-accent)] transition-colors">{b.fill ? <Square size={12} /> : <Droplet size={12} />}</button>
+                <span className="inline-flex rounded border border-[var(--color-border)] overflow-hidden shrink-0">
+                  <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, t0: Math.max(usePlaybackStore.getState().scrub, 0) }); }} title={t("edit.setStart")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ChevronFirst size={13} /></button>
+                  <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, t1: usePlaybackStore.getState().scrub }); }} title={t("edit.setEnd")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ChevronLast size={13} /></button>
+                  <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, t0: 0 }); }} title={t("edit.startVideo")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ArrowLeftToLine size={13} /></button>
+                  <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, t1: p.meta.duration || 0 }); }} title={t("edit.endVideo")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ArrowRightToLine size={13} /></button>
+                </span>
+                <button onClick={(e) => { e.stopPropagation(); branch("blur_del", { idx: i }); setSelBlur(null); }} className="shrink-0 hover:text-[var(--color-warn)] transition-colors"><Trash2 size={12} /></button>
+              </div>
+            ))}
+          {!(p.captions.blur_boxes || []).some((b) => blurAll || (frameScrub >= b.t0 - 0.6 && frameScrub <= b.t1 + 0.4)) &&
+            <div className="text-[11px] text-[var(--color-muted)]/50 py-3 text-center">—</div>}
+        </div>
+        <button onClick={async () => { const curT = usePlaybackStore.getState().scrub; const fresh = await branch("blur_add", { x: Math.round((p.meta.width || 0) * 0.25), y: Math.round((p.meta.height || 0) * 0.45), w: Math.round((p.meta.width || 0) * 0.5), h: Math.round((p.meta.height || 0) * 0.08), t0: Math.max(0, curT - 1), t1: curT + 2 }); if (fresh) setSelBlur((fresh.captions.blur_boxes || []).length - 1); }}
+          className="w-full mt-1.5 inline-flex items-center justify-center gap-1.5 text-[12px] py-1.5 rounded-lg border border-dashed border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-text)] transition-colors">
+          <Plus size={13} /> {t("blur.add")}
+        </button>
+      </div>
+    </div>
+  );
+});
+
+const TitlesLaneContent = memo(function TitlesLaneContent({
+  visible,
+  pid,
+  p,
+  fonts,
+  selTitle,
+  setSelTitle,
+  selTitles,
+  setSelTitles,
+  onSeek,
+  titleText,
+  burstRef,
+  setRendered,
+  setProject,
+  bump,
+  surfaceErr,
+  branch,
+  bulkDelIdx,
+}: {
+  visible: boolean;
+  pid: string;
+  p: Project;
+  fonts: Record<string, string>;
+  selTitle: number | null;
+  setSelTitle: (i: number | null) => void;
+  selTitles: Set<number>;
+  setSelTitles: React.Dispatch<React.SetStateAction<Set<number>>>;
+  onSeek: (t: number) => void;
+  titleText: (i: number, text: string) => void;
+  burstRef: React.MutableRefObject<string | null>;
+  setRendered: (b: boolean) => void;
+  setProject: (p: Project) => void;
+  bump: () => void;
+  surfaceErr: (err: unknown) => Promise<void>;
+  branch: (op: string, extra?: Record<string, unknown>) => Promise<Project | null>;
+  bulkDelIdx: (op: "del_titles" | "del_blurs", idxs: Set<number>, clear: () => void) => Promise<void>;
+}) {
   const { t } = useTranslation();
   return (
-    <div
-      key={seg.id}
-      ref={on ? activeRef : undefined}
-      onClick={() => onScrub(seg.start)}
-      title={isRegen ? "Фраза перегенерирована вручную" : undefined}
-      className={`rounded-xl p-2 border-l-[3px] transition-all cursor-pointer ${seg.hidden ? "opacity-50" : ""} ${isSelected ? "ring-1 ring-[var(--color-accent)]/60" : ""} ${
-        on
-          ? `bg-[var(--color-surface-2)] ${isRegen ? "border-emerald-400 ring-1 ring-emerald-400/40" : "border-[var(--color-accent)]"}`
-          : isRegen
-          ? "bg-emerald-500/10 border-emerald-400 hover:bg-emerald-500/15"
-          : "bg-[var(--color-surface-2)]/40 border-transparent hover:bg-[var(--color-surface-2)]/70"
-      }`}
-    >
-      <div className="flex items-center justify-between gap-1">
-        <div className="flex items-center gap-1 flex-1 min-w-0">
-          <span
-            className={`mono px-1.5 py-0.5 rounded text-[9px] font-bold border shrink-0 transition-colors ${
-              isRegen
-                ? "bg-emerald-500/25 text-emerald-300 border-emerald-400 font-extrabold shadow-sm"
-                : "bg-[var(--color-surface)] text-[var(--color-muted)] border-[var(--color-border)] opacity-70"
-            }`}
-            title={`Фраза #${idx + 1}\nID: ${seg.id}${isRegen ? "\n✨ Перегенерирована вручную" : ""}`}
-          >
-            #{idx + 1}
-          </span>
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onMoveUp(); }}
-            disabled={idx === 0}
-            title="Переместить вверх"
-            className="p-0.5 text-[var(--color-muted)] hover:text-[var(--color-accent)] disabled:opacity-20 transition-colors shrink-0"
-          >
-            <ChevronUp size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onMoveDown(); }}
-            disabled={idx === totalSegs - 1}
-            title="Переместить вниз"
-            className="p-0.5 text-[var(--color-muted)] hover:text-[var(--color-accent)] disabled:opacity-20 transition-colors shrink-0"
-          >
-            <ChevronDown size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onToggleSelect(); }}
-            className={`grid place-items-center w-3.5 h-3.5 rounded shrink-0 border transition-colors ${
-              isSelected ? "bg-[var(--color-accent)] border-[var(--color-accent)] text-[var(--color-on-accent)]" : "border-[var(--color-border)] hover:border-[var(--color-accent)]"
-            }`}
-          >
-            {isSelected && <Check size={10} />}
-          </button>
-          <button
-            type="button"
-            onClick={(e) => {
-              e.stopPropagation();
-              onVoiceMenu(e.currentTarget.getBoundingClientRect());
-            }}
-            title="Сменить спикера или индивидуальный голос фразы"
-            className={`mono px-1.5 py-0.5 rounded text-[9px] font-semibold flex items-center gap-1 transition-all border shrink-0 ${
-              seg.voice
-                ? "bg-purple-500/20 text-purple-300 border-purple-500/50 shadow-sm"
-                : "bg-[var(--color-overlay)] text-[var(--color-muted)] hover:text-white border-transparent hover:border-[var(--color-border)]"
-            }`}
-          >
-            {seg.voice ? (
-              <>
-                <span>SPK {seg.speaker ?? "0"}</span>
-                <span className="opacity-50">·</span>
-                {donorDisplayNum != null ? (
-                  <span className="text-cyan-300 font-bold" title={`Донор: фраза #${donorDisplayNum}`}>
-                    🧬 #{donorDisplayNum}
-                  </span>
-                ) : (
-                  <span className="text-purple-300 font-bold">🎙️ {seg.voice}</span>
-                )}
-              </>
-            ) : (
-              <span>SPK {seg.speaker ?? "0"}</span>
-            )}
-          </button>
-          <span
-            className={`mono text-[9.5px] px-1 py-0.5 rounded tabnum shrink-0 ${
-              on ? "bg-[var(--color-accent)] text-[var(--color-on-accent)] font-semibold" : "bg-[var(--color-overlay)] text-[var(--color-muted)]"
-            }`}
-          >
-            {fmtT(seg.start)} → {fmtT(seg.end)}
-          </span>
-        </div>
-        <div className="flex items-center gap-0.5 shrink-0 bg-[var(--color-surface)] px-1 py-0.5 rounded-md border border-[var(--color-border)]/60">
-          {(!seg.dirty && Boolean(seg.ckpt)) && <span title="Озвучено" className="inline-flex items-center"><Check size={12} className="text-emerald-400 shrink-0 mx-0.5" strokeWidth={2.5} /></span>}
-          {seg.dirty && <span className="text-[var(--color-accent)] text-[10px] mx-0.5" title="edited">●</span>}
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onPlay(); }}
-            title={t("seg.play")}
-            className="p-0.5 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"
-          >
-            <Play size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onPlaySolo(); }}
-            title={t("voice.playSolo")}
-            className={`p-0.5 transition-colors ${isSolo ? "text-amber-400 font-bold" : "text-[var(--color-muted)] hover:text-amber-400"}`}
-          >
-            <Headphones size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onRegen(); }}
-            disabled={isAnyRegen}
-            title={t("seg.regen")}
-            className="p-0.5 text-[var(--color-muted)] hover:text-[var(--color-accent)] disabled:opacity-40 transition-colors"
-          >
-            {isRegenerating ? <Loader2 size={13} className="animate-spin" /> : <RotateCw size={13} />}
-          </button>
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onKeep(); }}
-            disabled={isAnyRegen}
-            title={seg.keep_original ? t("seg.unkeep") : t("seg.keep")}
-            className={`p-0.5 disabled:opacity-40 transition-colors ${seg.keep_original ? "text-[var(--color-accent)]" : "text-[var(--color-muted)] hover:text-[var(--color-accent)]"}`}
-          >
-            <Music size={13} />
-          </button>
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onHide(); }}
-            disabled={isAnyRegen}
-            title={seg.hidden ? t("seg.show") : t("seg.hide")}
-            className="p-0.5 text-[var(--color-muted)] hover:text-[var(--color-accent)] disabled:opacity-40 transition-colors"
-          >
-            {seg.hidden ? <EyeOff size={13} /> : <Eye size={13} />}
-          </button>
-          <button
-            type="button"
-            onClick={(e) => { e.stopPropagation(); onDel(); }}
-            disabled={isAnyRegen}
-            title={t("seg.del")}
-            className="p-0.5 text-[var(--color-muted)] hover:text-[#ef4444] disabled:opacity-40 transition-colors"
-          >
-            <Trash2 size={13} />
-          </button>
-        </div>
-      </div>
-      <div className="text-[11px] text-[var(--color-muted)]/80 mt-1.5 leading-snug">{seg.src_text}</div>
-      <AutoGrowTextarea
-        id={`seg-txt-${seg.id}`}
-        value={seg.tgt_text}
-        onChange={(e) => onPatchText(e.target.value)}
-        onSplit={(textarea) => onSplitAtTextCursor(textarea)}
-        onKeyDown={(e) => {
-          if (useHotkeysStore.getState().matchesAction(e, "timeline.splitSegment")) {
-            e.preventDefault();
-            onSplitAtTextCursor(e.currentTarget);
-          } else if (useHotkeysStore.getState().matchesAction(e, "project.export")) {
-            e.preventDefault();
-            window.dispatchEvent(new CustomEvent("dub:trigger-export"));
-          }
-        }}
-        onClick={(e) => e.stopPropagation()}
-        onBlur={(e) => onPersistText(e.target.value)}
-        title="ПКМ — теги эмоций и эффектов, Ctrl+K — разрезать фразу"
-        className="w-full mt-1.5 bg-[var(--color-bg)]/60 border border-[var(--color-border)] rounded-lg p-1.5 text-[13px] leading-snug resize-none overflow-hidden focus:border-[var(--color-accent)] focus:outline-none transition-colors"
-      />
-      {on && (
-        <div className="flex items-center gap-1.5 mt-1.5" onClick={(e) => e.stopPropagation()} title={t("seg.timingHint")}>
-          <Clock size={11} className="text-[var(--color-muted)] shrink-0" />
-          <input
-            type="number"
-            step={0.1}
-            min={0}
-            defaultValue={seg.start.toFixed(2)}
-            key={`st${seg.id}-${seg.start}`}
-            onBlur={(e) => {
-              const v = parseFloat(e.target.value);
-              if (!isNaN(v) && Math.abs(v - seg.start) > 0.001) onTimingBlur("start", v);
-            }}
-            className="w-[62px] bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded px-1.5 py-0.5 text-[11px] mono tabnum focus:border-[var(--color-accent)] focus:outline-none"
-          />
-          <ArrowRight size={11} className="text-[var(--color-muted)] shrink-0" />
-          <input
-            type="number"
-            step={0.1}
-            min={0}
-            defaultValue={seg.end.toFixed(2)}
-            key={`en${seg.id}-${seg.end}`}
-            onBlur={(e) => {
-              const v = parseFloat(e.target.value);
-              if (!isNaN(v) && Math.abs(v - seg.end) > 0.001) onTimingBlur("end", v);
-            }}
-            className="w-[62px] bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded px-1.5 py-0.5 text-[11px] mono tabnum focus:border-[var(--color-accent)] focus:outline-none"
-          />
-          <span className="text-[10px] text-[var(--color-muted)]">{t("seg.seconds")}</span>
+    <div className={visible ? "space-y-2" : "hidden"}>
+      {!(p.captions.titles || []).length && <div className="text-[11px] text-[var(--color-muted)]/50 py-3 text-center">—</div>}
+      {(p.captions.titles || []).length > 0 && (
+        <div className="flex items-center gap-1.5 mb-1">
+          <button onClick={() => setSelTitles((prev) => prev.size === (p.captions.titles || []).length ? new Set() : new Set((p.captions.titles || []).map((_, i) => i)))}
+            className="px-2 py-0.5 rounded-md text-[11px] border border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-muted)] hover:text-[var(--color-text)] hover:border-[var(--color-accent)] transition-colors">{t("sel.all")}</button>
+          {selTitles.size > 0 && (<>
+            <span className="text-[11px] text-[var(--color-muted)]">{selTitles.size} {t("sel.count")}</span>
+            <button onClick={() => bulkDelIdx("del_titles", selTitles, () => setSelTitles(new Set()))}
+              className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-[var(--color-surface-2)] hover:text-[#ef4444] transition-colors"><Trash2 size={12} /></button>
+          </>)}
         </div>
       )}
-      {(on || isSelected) && !seg.keep_original && (
-        <div className="flex items-center gap-1.5 mt-1.5" onClick={(e) => e.stopPropagation()} title={t("seg.speakerHint")}>
-          <Users size={11} className="text-[var(--color-muted)] shrink-0" />
-          <select
-            value={seg.speaker ?? ""}
-            onChange={(e) => onSpeakerChange(e.target.value)}
-            className="flex-1 min-w-0 bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded px-1.5 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none transition-colors"
-          >
-            {seg.speaker == null && <option value="">—</option>}
-            {speakers.map((s) => (
-              <option key={s} value={s}>
-                SPK {s}
-              </option>
-            ))}
-            <option value="__new__">＋ {t("seg.newSpeaker")}</option>
-          </select>
+      {(p.captions.titles || []).map((ti, i) => (
+        <div key={`${ti.start}_${ti.end}_${i}`} onClick={() => { setSelTitle(i); onSeek(Math.max(ti.start, 0)); }}
+          className={`rounded-xl p-2.5 bg-[var(--color-surface-2)]/50 cursor-pointer transition-shadow ${selTitle === i ? "ring-1 ring-[var(--color-accent)]" : ""}`}>
+          <div className="flex items-center gap-2 mono text-[10px] text-[var(--color-muted)] mb-1.5">
+            <button onClick={() => setSelTitles((prev) => { const n = new Set(prev); n.has(i) ? n.delete(i) : n.add(i); return n; })}
+              className={`grid place-items-center w-3.5 h-3.5 rounded-sm shrink-0 border transition-colors ${selTitles.has(i) ? "bg-[var(--color-accent)] border-[var(--color-accent)] text-[var(--color-on-accent)]" : "border-[var(--color-border)] hover:border-[var(--color-accent)]"}`}>{selTitles.has(i) && <Check size={9} />}</button>
+            <span className="tabnum">{fmtT(ti.start)} → {fmtT(ti.end)}</span>
+            <button onClick={(e) => { e.stopPropagation(); branch("title_del", { idx: i }); setSelTitle(null); }} className="ml-auto hover:text-[var(--color-warn)] transition-colors" title="delete"><Trash2 size={12} /></button>
+          </div>
+          <input value={ti.tgt || ti.text} onChange={(e) => titleText(i, e.target.value)} onClick={(e) => e.stopPropagation()}
+            onBlur={async (e) => { burstRef.current = null; setRendered(false); try { setProject(await api.patch(pid, { op: "title", idx: i, text: e.target.value, tgt: e.target.value })); bump(); } catch (err) { await surfaceErr(err); } }}
+            className="w-full bg-[var(--color-bg)]/60 border border-[var(--color-border)] rounded p-1.5 text-[13px] focus:border-[var(--color-accent)] focus:outline-none transition-colors" />
+          <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
+            <button onClick={() => branch("title", { idx: i, bold: !ti.bold })}
+              className={`text-[11px] font-bold px-2 py-0.5 rounded border transition-colors ${ti.bold ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-border)] text-[var(--color-muted)]"}`}>{t("style.bold")}</button>
+            <button onClick={() => branch("title", { idx: i, italic: !ti.italic })}
+              className={`text-[11px] italic px-2 py-0.5 rounded border transition-colors ${ti.italic ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-border)] text-[var(--color-muted)]"}`}>{t("style.italic")}</button>
+            <button onClick={() => branch("title", { idx: i, uppercase: !ti.uppercase })} title={t("style.caps")}
+              className={`text-[11px] font-semibold px-2 py-0.5 rounded border transition-colors ${ti.uppercase ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-border)] text-[var(--color-muted)]"}`}>AA</button>
+            <input type="color" value={ti.color || "#FFFFFF"} onChange={(e) => branch("title", { idx: i, color: e.target.value })}
+              title={t("style.color")} className="w-7 h-6 rounded bg-transparent cursor-pointer border border-[var(--color-border)]" />
+            <input type="color" value={ti.outline || "#000000"} onChange={(e) => branch("title", { idx: i, outline: e.target.value })}
+              title={t("style.outline")} className="w-7 h-6 rounded bg-transparent cursor-pointer border border-dashed border-[var(--color-border)]" />
+            <input key={`ow${i}-${ti.outline_w ?? "a"}`} type="number" min={0} max={20} defaultValue={ti.outline_w ?? undefined} placeholder={t("style.outlineW")} title={t("style.outlineWFull")}
+              onBlur={(e) => branch("title", { idx: i, outline_w: e.target.value === "" ? null : parseInt(e.target.value) })}
+              className="w-12 bg-[var(--color-surface-2)] border border-dashed border-[var(--color-border)] rounded px-1 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none" />
+            <select value={ti.shadow_dir ?? ""} title={t("style.shadow")}
+              onChange={(e) => branch("title", { idx: i, shadow_dir: e.target.value === "" ? null : parseInt(e.target.value) })}
+              className="bg-[var(--color-surface-2)] border border-dashed border-[var(--color-border)] rounded px-1 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none">
+              {SHADOW_DIRS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+            </select>
+            <input key={`sz${i}-${ti.size_px ?? "a"}`} type="number" min={12} max={300} defaultValue={ti.size_px ?? undefined} placeholder="px" title={t("style.size")}
+              onBlur={(e) => branch("title", { idx: i, size_px: e.target.value ? parseInt(e.target.value) : null })}
+              className="w-12 bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded px-1 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none" />
+            <select value={ti.font || ""} onChange={(e) => branch("title", { idx: i, font: e.target.value })}
+              className="bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded px-1.5 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none">
+              <option value="">{t("style.font")}</option>
+              {Object.keys(fonts).map((f) => <option key={f} value={f}>{f}</option>)}
+            </select>
+            <span className="inline-flex rounded border border-[var(--color-border)] overflow-hidden">
+              {([["left", AlignLeft, "edit.alignLeft"], ["center", AlignCenter, "edit.alignCenter"], ["right", AlignRight, "edit.alignRight"]] as const).map(([a, Ic, k]) => (
+                <button key={a} onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, align: a }); }} title={t(k)}
+                  className={`px-1.5 py-1 transition-colors ${(ti.align || "center") === a ? "bg-[var(--color-accent)] text-[var(--color-on-accent)]" : "text-[var(--color-muted)] hover:text-[var(--color-text)]"}`}><Ic size={12} /></button>
+              ))}
+            </span>
+            <span className="inline-flex rounded border border-[var(--color-border)] overflow-hidden shrink-0">
+              <button onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, start: usePlaybackStore.getState().scrub }); }} title={t("edit.setStart")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ChevronFirst size={13} /></button>
+              <button onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, end: usePlaybackStore.getState().scrub }); }} title={t("edit.setEnd")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ChevronLast size={13} /></button>
+              <button onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, start: 0 }); }} title={t("edit.startVideo")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ArrowLeftToLine size={13} /></button>
+              <button onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, end: p.meta.duration || 0 }); }} title={t("edit.endVideo")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ArrowRightToLine size={13} /></button>
+            </span>
+          </div>
         </div>
-      )}
+      ))}
+      <button onClick={async () => { const curT = usePlaybackStore.getState().scrub; const fresh = await branch("title_add", { text: "Title", x: Math.round((p.meta.width || 0) * 0.15), y: Math.round((p.meta.height || 0) * 0.4), w: Math.round((p.meta.width || 0) * 0.7), h: Math.round((p.meta.height || 0) * 0.1), t0: Math.max(0, curT - 0.5), t1: curT + 3 }); if (fresh) setSelTitle((fresh.captions.titles || []).length - 1); }}
+        className="w-full inline-flex items-center justify-center gap-1.5 text-[12px] py-1.5 rounded-lg border border-dashed border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-text)] transition-colors">
+        <Plus size={13} /> {t("titles.add")}
+      </button>
     </div>
   );
 });
@@ -4808,7 +4626,26 @@ function Editor() {
   const redo = useStore((s) => s.redo);
   const canUndo = useStore((s) => s.past.length > 0);
   const canRedo = useStore((s) => s.future.length > 0);
-  const [scrub, setScrub] = useState(initialScrub);                   // ?t=SEC — deep-link на кадр (для скринов/шаринга), иначе 0с
+  const scrubRef = useRef(initialScrub());                               // свежий scrub без stale-замыкания в хоткеях
+  const seekSeqRef = useRef(0);
+  const lastAvSyncRef = useRef(0);
+  const playSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(() => {
+    const init = initialScrub();
+    scrubRef.current = init;
+    usePlaybackStore.getState().reset(init);
+    const curSegs = useStore.getState().project?.segments || [];
+    usePlaybackStore.getState().syncActiveSegment(curSegs);
+    return usePlaybackStore.subscribe((s) => {
+      scrubRef.current = s.scrub;
+    });
+  }, [pid]);
+  useEffect(() => {
+    usePlaybackStore.getState().syncActiveSegment(p.segments);
+  }, [p.segments]);
+  useEffect(() => () => {
+    if (playSafetyTimerRef.current) clearTimeout(playSafetyTimerRef.current);
+  }, []);
   const [seekRequest, setSeekRequest] = useState<SeekRequest | null>(null);
   const [selSegs, setSelSegs] = useState<Set<string>>(new Set());     // multi-select for bulk hide/delete
   const [selBlurs, setSelBlurs] = useState<Set<number>>(new Set());   // multi-select: mask boxes
@@ -4996,7 +4833,6 @@ function Editor() {
     }
   }, []);
 
-  const scrubRef = useRef(0);                                         // свежий scrub без stale-замыкания в хоткеях
   const audioRef = useRef<HTMLAudioElement>(null);
   const [vol, setVol] = useState<number>(() => { const s = localStorage.getItem("dub-vol"); return s ? parseFloat(s) : 1; });
   const [audioErr, setAudioErr] = useState(false);
@@ -5118,7 +4954,7 @@ function Editor() {
   // Text-cursor split helper (Ctrl+Enter in text area)
   const handleSplitAtTextCursor = async (seg: Project["segments"][number], textarea: HTMLTextAreaElement) => {
     const pos = textarea.selectionStart;
-    const text = seg.tgt_text || "";
+    const text = textarea.value || seg.tgt_text || "";
     if (pos <= 0 || pos >= text.length) return;
     const text1 = text.slice(0, pos).trim();
     const text2 = text.slice(pos).trim();
@@ -5160,9 +4996,12 @@ function Editor() {
         const tag = (e.target as HTMLElement)?.tagName;
         if (tag === "INPUT" || tag === "TEXTAREA") return;
         e.preventDefault();
-        const activeSeg = p.segments.find((s) => scrub >= s.start && scrub <= s.end);
+        const curProj = useStore.getState().project;
+        if (!curProj) return;
+        const curScrub = scrubRef.current;
+        const activeSeg = curProj.segments.find((s) => curScrub >= s.start && curScrub <= s.end);
         if (activeSeg) {
-          const t = Math.round(scrub * 100) / 100;
+          const t = Math.round(curScrub * 100) / 100;
           if (t > activeSeg.start + 0.1 && t < activeSeg.end - 0.1) {
             const ratio = (t - activeSeg.start) / Math.max(0.1, activeSeg.end - activeSeg.start);
             const srcWords = (activeSeg.src_text || "").trim().split(/\s+/);
@@ -5175,7 +5014,7 @@ function Editor() {
             const s1_tgt = tgtWords.slice(0, tgtSplitIdx).join(" ");
             const s2_tgt = tgtWords.slice(tgtSplitIdx).join(" ");
 
-            pushHistory(p);
+            pushHistory(curProj);
             setRendered(false);
             api.patch(pid, { op: "segment", id: activeSeg.id, start: activeSeg.start, end: t, src_text: s1_src, tgt_text: s1_tgt })
               .then(() => api.patch(pid, {
@@ -5199,7 +5038,7 @@ function Editor() {
     };
     window.addEventListener("keydown", handleGlobalKey);
     return () => window.removeEventListener("keydown", handleGlobalKey);
-  }, [p.segments, scrub, pid]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [pid]); // eslint-disable-line react-hooks/exhaustive-deps
   const [regenId, setRegenId] = useState<string | null>(null);        // segment whose TTS is being re-generated
   const [remixText, setRemixText] = useState("");                     // funny-remix theme/instruction for Gemma
   const [remixing, setRemixing] = useState(false);
@@ -5348,8 +5187,17 @@ function Editor() {
 
 
   // уникальные спикеры проекта (для переброса фразы другому спикеру на плашке; голос спикера — в настройках голосов)
-  const speakers = Array.from(new Set(p.segments.map((s) => s.speaker).filter((s): s is string => s != null && s !== "")))
-    .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  const speakers = useMemo(
+    () =>
+      Array.from(
+        new Set(p.segments.map((s) => s.speaker).filter((s): s is string => s != null && s !== ""))
+      ).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })),
+    [p.segments]
+  );
+  const regeneratedCount = useMemo(
+    () => p.segments.reduce((acc, s) => acc + (s.extra?.regenerated ? 1 : 0), 0),
+    [p.segments]
+  );
   const voicedCount = useMemo(
     () => p.segments.filter((s) => !s.dirty && Boolean(s.ckpt)).length,
     [p.segments]
@@ -5804,53 +5652,81 @@ function Editor() {
   }
   function playFull() {                                               // bottom-bar Play: play the whole dub from the playhead
     pendingPlayOnSeekedRef.current = false;
+    if (playSafetyTimerRef.current) {
+      clearTimeout(playSafetyTimerRef.current);
+      playSafetyTimerRef.current = null;
+    }
     const a = audioRef.current;
     if (play) { setPlay(false); return; }
     playEndRef.current = Infinity;
-    if (a && hasDubTrack) a.currentTime = scrub;
+    if (a && hasDubTrack) a.currentTime = scrubRef.current;
     setPlay(true);
   }
   function playSeg(seg: Project["segments"][number]) {               // play JUST this phrase's TTS [start, end]
+    if (playSafetyTimerRef.current) {
+      clearTimeout(playSafetyTimerRef.current);
+      playSafetyTimerRef.current = null;
+    }
     const a = audioRef.current;
     playEndRef.current = seg.end;
-    const clamped = clampTime(seg.start, p.meta.duration || seg.start);
-    if (a && hasDubTrack) a.currentTime = clamped;
-    setScrub(clamped);
-    setSeekRequest({ id: Date.now(), time: clamped });
+    const curProj = useStore.getState().project || p;
+    const clamped = clampTime(seg.start, curProj.meta.duration || seg.start);
+    if (a && hasDubTrack) {
+      if (!a.paused) a.pause();
+      a.currentTime = clamped;
+    }
+    usePlaybackStore.getState().setScrub(clamped, curProj.segments);
+    scrubRef.current = clamped;
+    setSeekRequest({ id: ++seekSeqRef.current, time: clamped });
     setRendered(false);
 
-    if (play) {
+    if (audioOnly) {
+      pendingPlayOnSeekedRef.current = false;
+      setPlay(true);
       return;
     }
 
-    // «Умный старт»: дожидаемся готовности кадра видео (события seeked) или стартуем по таймауту 60 мс
+    if (play) {
+      setPlay(false);
+    }
+
+    // «Умный старт»: дожидаемся готовности кадра видео (события seeked) или стартуем по страховочному таймауту 300 мс
     pendingPlayOnSeekedRef.current = true;
-    setTimeout(() => {
+    playSafetyTimerRef.current = setTimeout(() => {
+      playSafetyTimerRef.current = null;
       if (pendingPlayOnSeekedRef.current) {
         pendingPlayOnSeekedRef.current = false;
-        if (!play) setPlay(true);
+        setPlay(true);
       }
-    }, 60);
+    }, 300);
   }
 
   const handleVideoSeeked = () => {
     if (pendingPlayOnSeekedRef.current) {
       pendingPlayOnSeekedRef.current = false;
-      if (!play) setPlay(true);
+      if (playSafetyTimerRef.current) {
+        clearTimeout(playSafetyTimerRef.current);
+        playSafetyTimerRef.current = null;
+      }
+      setPlay(true);
     }
   };
 
   // единый seek: скраб вейформы/слайдера + позиция dub-аудио (используется хоткеями, слайдером и вейформой)
   function onSeek(tt: number) {
-    userScrolledAtRef.current = 0;
     pendingPlayOnSeekedRef.current = false;
-    const clamped = clampTime(tt, p.meta.duration || tt);
+    if (playSafetyTimerRef.current) {
+      clearTimeout(playSafetyTimerRef.current);
+      playSafetyTimerRef.current = null;
+    }
+    const curProj = useStore.getState().project || p;
+    const clamped = clampTime(tt, curProj.meta.duration || tt);
     setRendered(false);
-    setScrub(clamped);
-    setSeekRequest({ id: Date.now(), time: clamped });
+    usePlaybackStore.getState().setScrub(clamped, curProj.segments);
+    scrubRef.current = clamped;
+    setSeekRequest({ id: ++seekSeqRef.current, time: clamped });
     if (audioRef.current && hasDubTrack) audioRef.current.currentTime = clamped;
   }
-  useEffect(() => { scrubRef.current = scrub; }, [scrub]);   // свежий scrub для хоткеев (без stale-замыкания)
   const setVolK = (v: number) => { setVol(v); if (audioRef.current) audioRef.current.volume = v; localStorage.setItem("dub-vol", String(v)); };
   const blockedRef = useRef(() => document.querySelector(".glass-scrim") != null);
   blockedRef.current = () => document.querySelector(".glass-scrim") != null;
@@ -5898,21 +5774,24 @@ function Editor() {
   }
   async function doUndo() { await restoreHistory("undo"); }
   async function doRedo() { await restoreHistory("redo"); }
+  const globalKeyHandlersRef = useRef({ doUndo, doRedo, doMixAudio, branch });
+  globalKeyHandlersRef.current = { doUndo, doRedo, doMixAudio, branch };
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
       const hk = useHotkeysStore.getState();
+      const actions = globalKeyHandlersRef.current;
 
       if (hk.matchesAction(e, "project.undo")) {
         e.preventDefault();
-        doUndo();
+        actions.doUndo();
         return;
       }
       if (hk.matchesAction(e, "project.redo")) {
         e.preventDefault();
-        doRedo();
+        actions.doRedo();
         return;
       }
       if (hk.matchesAction(e, "project.export")) {
@@ -5922,7 +5801,7 @@ function Editor() {
       }
       if (hk.matchesAction(e, "project.mixAudio")) {
         e.preventDefault();
-        doMixAudio();
+        actions.doMixAudio();
         return;
       }
       if (hk.matchesAction(e, "project.new")) {
@@ -5941,33 +5820,33 @@ function Editor() {
       }
       if (hk.matchesAction(e, "mode.subtitles")) {
         e.preventDefault();
-        branch("mode", { value: "subtitles" });
+        actions.branch("mode", { value: "subtitles" });
         return;
       }
       if (hk.matchesAction(e, "mode.dub")) {
         e.preventDefault();
-        branch("mode", { value: "dub" });
+        actions.branch("mode", { value: "dub" });
         return;
       }
       if (hk.matchesAction(e, "mode.voiceover")) {
         e.preventDefault();
-        branch("mode", { value: "voiceover" });
+        actions.branch("mode", { value: "voiceover" });
         return;
       }
       if (hk.matchesAction(e, "mode.funny")) {
         e.preventDefault();
-        branch("mode", { value: "funny" });
+        actions.branch("mode", { value: "funny" });
         return;
       }
       if (hk.matchesAction(e, "mode.transcribe")) {
         e.preventDefault();
-        branch("mode", { value: "transcribe" });
+        actions.branch("mode", { value: "transcribe" });
         return;
       }
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, [pid, p, scrub]);
+  }, [pid]);
   async function doExport() {
     const exId = `export-${pid}`;   // одна запись на проект (повторный экспорт заменяет её, а не плодит дубли)
     
@@ -6054,8 +5933,6 @@ function Editor() {
     finally { setRemixing(false); }
   }
 
-  const isActive = (seg: Project["segments"][number]) => scrub >= seg.start && scrub < seg.end;
-  const activeId = p.segments.find(isActive)?.id;
   const MODES = [["subtitles", Captions], ["dub", AudioLines], ["voiceover", Mic2], ["funny", Sparkles], ["transcribe", FileText]] as const;
   const cmds = [
     { label: t("mode.subtitles"), run: () => branch("mode", { value: "subtitles" }) },
@@ -6069,61 +5946,119 @@ function Editor() {
     { label: t("hotkeys.title"), run: () => setShowHelp(true) },
     ...Object.keys(presets).map((n) => ({ label: `${t("preset.title")}: ${n}`, run: () => branch("preset", { name: n }) })),
   ];
-  const subsContainerRef = useRef<HTMLDivElement>(null);
-  const activeRef = useRef<HTMLDivElement>(null);
-  const prevActiveIdRef = useRef<string | null>(null);
-  const prevViewModeRef = useRef<string | null>(null);
-  const userScrolledAtRef = useRef<number>(0);
-  useEffect(() => {
-    const viewModeChanged = prevViewModeRef.current !== subsViewMode;
-    prevViewModeRef.current = subsViewMode;
 
-    if (!activeId) return;
-    if (activeId === prevActiveIdRef.current && !viewModeChanged) return;
-    prevActiveIdRef.current = activeId;
+  // Стабильные реф-обёртки для колбэков списка фраз (чтобы React.memo в SubtitleListPane и SubtitleCard работал на 100%)
+  const editorActionsRef = useRef({
+    onSeek,
+    handleSaveSubtitles,
+    handleSaveAss,
+    handleImportSubtitles,
+    doBulkSetSpeaker,
+    bulkSeg,
+    doBulkRegen,
+    handleRowMouseDown,
+    handleRowMouseEnter,
+    moveSeg,
+    playSeg,
+    playSoloSeg,
+    doRegen,
+    doKeepSeg,
+    doHideSeg,
+    doDelSeg,
+    patchSeg,
+    persistSeg,
+    handleSplitAtTextCursor,
+    addSeg,
+    surfaceErr,
+    selSegs,
+    voiceMenuSeg,
+  });
+  editorActionsRef.current = {
+    onSeek,
+    handleSaveSubtitles,
+    handleSaveAss,
+    handleImportSubtitles,
+    doBulkSetSpeaker,
+    bulkSeg,
+    doBulkRegen,
+    handleRowMouseDown,
+    handleRowMouseEnter,
+    moveSeg,
+    playSeg,
+    playSoloSeg,
+    doRegen,
+    doKeepSeg,
+    doHideSeg,
+    doDelSeg,
+    patchSeg,
+    persistSeg,
+    handleSplitAtTextCursor,
+    addSeg,
+    surfaceErr,
+    selSegs,
+    voiceMenuSeg,
+  };
 
-    // Пауза автоскролла: если пользователь недавно скроллил список вручную, не перебиваем его действия во время воспроизведения
-    if (play && Date.now() - userScrolledAtRef.current < 4000 && !viewModeChanged) {
-      return;
+  const cbSeek = useCallback((t: number) => editorActionsRef.current.onSeek(t), []);
+  const cbSaveSubtitles = useCallback(() => { void editorActionsRef.current.handleSaveSubtitles(); }, []);
+  const cbSaveAss = useCallback(() => { void editorActionsRef.current.handleSaveAss(); }, []);
+  const cbImportSubtitles = useCallback((f: File) => { void editorActionsRef.current.handleImportSubtitles(f); }, []);
+  const cbBulkSetSpeaker = useCallback((spk: string) => { void editorActionsRef.current.doBulkSetSpeaker(spk); }, []);
+  const cbBulkKeep = useCallback(() => { void editorActionsRef.current.bulkSeg("keep_segments", { keep: true }); }, []);
+  const cbBulkHide = useCallback(() => { void editorActionsRef.current.bulkSeg("hide_segments", { hidden: true }); }, []);
+  const cbBulkRegen = useCallback(() => { void editorActionsRef.current.doBulkRegen(); }, []);
+  const cbBulkDel = useCallback(() => { void editorActionsRef.current.bulkSeg("del_segments"); }, []);
+  const cbRowMouseDown = useCallback((idx: number, segId: string, e: React.MouseEvent) => editorActionsRef.current.handleRowMouseDown(idx, segId, e), []);
+  const cbRowMouseEnter = useCallback((idx: number) => editorActionsRef.current.handleRowMouseEnter(idx), []);
+  const cbActorPicker = useCallback((segId: string, rect: DOMRect) => {
+    const curSel = editorActionsRef.current.selSegs;
+    const targetIds = (curSel.has(segId) || curSel.size > 1) && curSel.size > 0 ? [...curSel] : [segId];
+    setActorPickerState({ targetIds, x: rect.left, y: rect.bottom + 4 });
+  }, []);
+  const cbMoveSeg = useCallback((segId: string, dir: "up" | "down") => { void editorActionsRef.current.moveSeg(segId, dir); }, []);
+  const cbVoiceMenu = useCallback((segId: string, rect: DOMRect) => {
+    const curMenu = editorActionsRef.current.voiceMenuSeg;
+    setVoiceMenuSeg(curMenu?.id === segId ? null : { id: segId, x: rect.left, y: rect.bottom + 4 });
+  }, []);
+  const cbPlaySeg = useCallback((seg: Project["segments"][number]) => editorActionsRef.current.playSeg(seg), []);
+  const cbPlaySolo = useCallback((segId: string) => editorActionsRef.current.playSoloSeg(segId), []);
+  const cbRegen = useCallback((segId: string) => { void editorActionsRef.current.doRegen(segId); }, []);
+  const cbKeep = useCallback((segId: string) => { void editorActionsRef.current.doKeepSeg(segId); }, []);
+  const cbHide = useCallback((segId: string) => { void editorActionsRef.current.doHideSeg(segId); }, []);
+  const cbDel = useCallback((segId: string) => { void editorActionsRef.current.doDelSeg(segId); }, []);
+  const cbPatchText = useCallback((segId: string, val: string) => editorActionsRef.current.patchSeg(segId, val), []);
+  const cbPersistText = useCallback((segId: string, val: string) => {
+    burstRef.current = null;
+    void editorActionsRef.current.persistSeg(segId, val);
+  }, []);
+  const cbSplitAtCursor = useCallback((seg: Project["segments"][number], textarea: HTMLTextAreaElement) => {
+    void editorActionsRef.current.handleSplitAtTextCursor(seg, textarea);
+  }, []);
+  const cbTimingBlur = useCallback(async (segId: string, field: "start" | "end", val: number) => {
+    setRendered(false);
+    try {
+      setProject(await api.patch(pid, { op: "segment", id: segId, [field]: val }));
+      bump();
+    } catch (err) {
+      await editorActionsRef.current.surfaceErr(err);
     }
-
-    const container = subsContainerRef.current;
-    if (!container) return;
-
-    // Липкая панель инструментов внутри контейнера занимает ~52px (или ~98px в режиме карточек при активном множественном выборе)
-    const STICKY_HEADER_H = subsViewMode === "cards" && selSegs.size > 0 ? 98 : 52;
-
-    if (activeRef.current) {
-      const containerRect = container.getBoundingClientRect();
-      const elRect = activeRef.current.getBoundingClientRect();
-
-      // Защита: если элемент скрыт или имеет нулевой размер, не используем некорректный rect
-      if (elRect.height === 0 && elRect.width === 0) {
-        return;
-      }
-
-      const elRelativeTop = elRect.top - containerRect.top;
-      const elRelativeBottom = elRect.bottom - containerRect.top;
-
-      // Зона видимости (Deadzone): если карточка/строка уже комфортно видна между шапкой и низом контейнера — не скроллим
-      if (!viewModeChanged && elRelativeTop >= STICKY_HEADER_H + 10 && elRelativeBottom <= container.clientHeight - 10) {
-        return;
-      }
-
-      // При выходе за пределы видимости — позиционируем карточку/строку с отступом под липкой шапкой
-      const delta = elRelativeTop - (STICKY_HEADER_H + 16);
-      const targetTop = Math.max(0, container.scrollTop + delta);
-      container.scrollTo({ top: targetTop, behavior: play ? "auto" : "smooth" });
-    } else {
-      // Карточка/строка вне текущего диапазона DOM — скроллим контейнер к её оценочной позиции
-      const activeIdx = p.segments.findIndex((s) => s.id === activeId);
-      if (activeIdx >= 0) {
-        const ROW_ESTIMATE = subsViewMode === "table" ? 32 : 135;
-        const targetTop = Math.max(0, activeIdx * ROW_ESTIMATE - STICKY_HEADER_H - 16);
-        container.scrollTo({ top: targetTop, behavior: play ? "auto" : "smooth" });
-      }
+  }, [pid, setRendered, setProject, bump]);
+  const cbSpeakerChange = useCallback(async (segId: string, rawVal: string) => {
+    let val = rawVal;
+    if (val === "__new__") {
+      const segs = useStore.getState().project?.segments || [];
+      const nums = segs.map((x) => parseInt(x.speaker ?? "", 10)).filter((n) => !isNaN(n));
+      val = String(nums.length ? Math.max(...nums) + 1 : 1);
     }
-  }, [activeId, subsViewMode, play, selSegs.size]);
+    setRendered(false);
+    try {
+      setProject(await api.patch(pid, { op: "segment", id: segId, speaker: val }));
+      bump();
+    } catch (err) {
+      await editorActionsRef.current.surfaceErr(err);
+    }
+  }, [pid, setRendered, setProject, bump]);
+  const cbAddSeg = useCallback(() => { void editorActionsRef.current.addSeg(); }, []);
   return (
     <div className="flex-1 grid grid-cols-[1fr_420px] min-h-0">
       {/* Левая / Центральная секция: Видеопревью + Таймлайн на всю ширину */}
@@ -6272,7 +6207,6 @@ function Editor() {
                         }
                       : p
                   }
-                  scrub={scrub}
                   seekRequest={seekRequest}
                   rendered={rendered}
                   lane={lane}
@@ -6287,8 +6221,16 @@ function Editor() {
                         setPlay(false);
                         return;
                       }
+                    } else if (audioRef.current && audioPlayingRef.current && !audioRef.current.paused) {
+                      const drift = audioRef.current.currentTime - t;
+                      const now = performance.now();
+                      if (Math.abs(drift) > 0.18 && now - lastAvSyncRef.current > 800) {
+                        lastAvSyncRef.current = now;
+                        setSeekRequest({ id: ++seekSeqRef.current, time: audioRef.current.currentTime });
+                      }
                     }
-                    setScrub(t);
+                    const curSegs = useStore.getState().project?.segments;
+                    usePlaybackStore.getState().setScrub(t, curSegs);
                   }}
                   onSeeked={handleVideoSeeked}
                   onEnded={() => {
@@ -6328,13 +6270,9 @@ function Editor() {
                 <div className="bg-gradient-to-t from-black/95 via-black/75 to-transparent pt-14 pb-6 px-8 flex flex-col gap-3">
                   {/* Ползунок перемотки таймлайна */}
                   <div className="flex items-center gap-3">
-                    <input
-                      type="range"
-                      min={0}
-                      max={Math.max(0.1, p.meta.duration || 0)}
-                      step={0.05}
-                      value={Math.min(scrub, p.meta.duration || 0)}
-                      onChange={(e) => onSeek(parseFloat(e.target.value))}
+                    <ScrubRangeSlider
+                      duration={p.meta.duration || 0}
+                      onSeek={onSeek}
                       className="w-full h-1.5 hover:h-2.5 bg-white/25 hover:bg-white/35 rounded-full appearance-none cursor-pointer accent-[var(--color-accent)] transition-all"
                     />
                   </div>
@@ -6352,33 +6290,32 @@ function Editor() {
                         {play ? <Pause size={18} fill="currentColor" /> : <Play size={18} className="ml-0.5" fill="currentColor" />}
                       </button>
 
-                      <button
-                        type="button"
-                        onClick={() => onSeek(Math.max(0, scrub - 5))}
+                      <ScrubStepButton
+                        delta={-5}
+                        duration={p.meta.duration || 0}
+                        onSeek={onSeek}
                         title="Назад на 5 сек (←)"
                         className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white/90 hover:text-white transition-colors"
                       >
                         <RotateCcw size={16} />
-                      </button>
+                      </ScrubStepButton>
 
-                      <button
-                        type="button"
-                        onClick={() => onSeek(Math.min(p.meta.duration || 0, scrub + 5))}
+                      <ScrubStepButton
+                        delta={5}
+                        duration={p.meta.duration || 0}
+                        onSeek={onSeek}
                         title="Вперед на 5 сек (→)"
                         className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white/90 hover:text-white transition-colors"
                       >
                         <RotateCw size={16} />
-                      </button>
+                      </ScrubStepButton>
 
-                      <div className="mono text-[13px] tabnum tracking-wider text-white/90 font-medium ml-2 px-2.5 py-1 rounded-md bg-black/40 border border-white/10">
-                        <span className="text-[var(--color-accent)] font-semibold">
-                          {`${Math.floor(scrub / 60)}:${String(Math.floor(scrub % 60)).padStart(2, "0")}.${Math.floor((scrub % 1) * 10)}`}
-                        </span>
-                        <span className="text-white/35 mx-1.5">/</span>
-                        <span className="text-white/60">
-                          {`${Math.floor((p.meta.duration || 0) / 60)}:${String(Math.floor((p.meta.duration || 0) % 60)).padStart(2, "0")}`}
-                        </span>
-                      </div>
+                      <ScrubTimecode
+                        duration={p.meta.duration || 0}
+                        className="mono text-[13px] tabnum tracking-wider text-white/90 font-medium ml-2 px-2.5 py-1 rounded-md bg-black/40 border border-white/10"
+                        sepClassName="text-white/35 mx-1.5"
+                        totalClassName="text-white/60"
+                      />
                     </div>
 
                     {/* По центру: Переключатель дорожек аудиомониторинга */}
@@ -6479,13 +6416,9 @@ function Editor() {
           {/* Панель управления плеером прямо под видео (Audio Monitoring & Transport Bar) */}
           <div className="shrink-0 px-3 py-2 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl flex flex-col gap-2 shadow-sm">
             {/* Верхняя строка: Ползунок перемотки видео */}
-            <input
-              type="range"
-              min={0}
-              max={Math.max(0.1, p.meta.duration || 0)}
-              step={0.05}
-              value={Math.min(scrub, p.meta.duration || 0)}
-              onChange={(e) => onSeek(parseFloat(e.target.value))}
+            <ScrubRangeSlider
+              duration={p.meta.duration || 0}
+              onSeek={onSeek}
               className="w-full h-1.5 accent-[var(--color-accent)] cursor-pointer"
             />
 
@@ -6598,12 +6531,12 @@ function Editor() {
                 </button>
 
                 {/* Кнопка «Принять правки» со счётчиком перегенерированных фраз */}
-                {p.segments.some((s) => Boolean(s.extra?.regenerated)) && (
+                {regeneratedCount > 0 && (
                   <button
                     type="button"
                     onClick={async () => {
                       try {
-                        const count = p.segments.filter((s) => Boolean(s.extra?.regenerated)).length;
+                        const count = regeneratedCount;
                         const fresh = await api.patch(pid, { op: "clear_regen" });
                         setProject(fresh);
                         bump();
@@ -6617,7 +6550,7 @@ function Editor() {
                     className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/50 hover:border-emerald-400 text-emerald-300 hover:text-emerald-200 hover:bg-emerald-500/25 font-semibold text-[11px] transition-all shadow-sm shrink-0"
                   >
                     <Check size={12} className="text-emerald-400" />
-                    <span>Принять ({p.segments.filter((s) => Boolean(s.extra?.regenerated)).length})</span>
+                    <span>Принять ({regeneratedCount})</span>
                   </button>
                 )}
               </div>
@@ -6707,14 +6640,12 @@ function Editor() {
               {/* Справа: Точный таймкод, Скорость (0.5x, 1.0x, 1.5x, 2.0x) и Громкость */}
               <div className="flex items-center gap-2 shrink-0">
                 {/* Точный таймкод с миллисекундами */}
-                <div className="mono text-[11px] tabnum px-2.5 py-1 bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded-lg shadow-inner">
-                  <span className="text-[var(--color-accent)] font-semibold">
-                    {`${Math.floor(scrub / 60)}:${String(Math.floor(scrub % 60)).padStart(2, "0")}.${String(Math.floor((scrub % 1) * 1000)).padStart(3, "0")}`}
-                  </span>
-                  <span className="text-[var(--color-muted)]">
-                    {` / ${Math.floor((p.meta.duration || 0) / 60)}:${String(Math.floor((p.meta.duration || 0) % 60)).padStart(2, "0")}`}
-                  </span>
-                </div>
+                <ScrubTimecode
+                  duration={p.meta.duration || 0}
+                  showMillis
+                  className="mono text-[11px] tabnum px-2.5 py-1 bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded-lg shadow-inner"
+                  totalClassName="text-[var(--color-muted)]"
+                />
 
                 {/* Громкость */}
                 <div className="flex items-center gap-1.5 px-2.5 py-1 bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded-lg text-xs" title={t("play.volume")}>
@@ -6777,7 +6708,6 @@ function Editor() {
               <MultiTrackTimeline
                 pid={pid}
                 duration={p.meta.duration || 0}
-                scrub={scrub}
                 segments={p.segments}
                 playing={play}
                 onSeek={onSeek}
@@ -6859,376 +6789,82 @@ function Editor() {
               )}
             </div>
 
-            {/* Скролл-тело списка субтитров */}
+            <SubtitleListPane
+              visible={lane === "subs"}
+              segments={p.segments}
+              speakers={speakers}
+              subsViewMode={subsViewMode}
+              play={play}
+              selSegs={selSegs}
+              setSelSegs={setSelSegs}
+              regenId={regenId}
+              soloPlayingId={soloPlayingId}
+              fmtT={fmtT}
+              onSeek={cbSeek}
+              onSaveSubtitles={cbSaveSubtitles}
+              onSaveAss={cbSaveAss}
+              onImportSubtitles={cbImportSubtitles}
+              onBulkSetSpeaker={cbBulkSetSpeaker}
+              onBulkKeep={cbBulkKeep}
+              onBulkHide={cbBulkHide}
+              onBulkRegen={cbBulkRegen}
+              onBulkDel={cbBulkDel}
+              onRowMouseDown={cbRowMouseDown}
+              onRowMouseEnter={cbRowMouseEnter}
+              onActorPicker={cbActorPicker}
+              onMove={cbMoveSeg}
+              onVoiceMenu={cbVoiceMenu}
+              onPlay={cbPlaySeg}
+              onPlaySolo={cbPlaySolo}
+              onRegen={cbRegen}
+              onKeep={cbKeep}
+              onHide={cbHide}
+              onDel={cbDel}
+              onPatchText={cbPatchText}
+              onPersistText={cbPersistText}
+              onSplitAtTextCursor={cbSplitAtCursor}
+              onTimingBlur={cbTimingBlur}
+              onSpeakerChange={cbSpeakerChange}
+              onAddSeg={cbAddSeg}
+            />
             <div
-              ref={subsContainerRef}
               data-kb-scroll
-              onWheel={() => { userScrolledAtRef.current = Date.now(); }}
-              onPointerDown={() => { userScrolledAtRef.current = Date.now(); }}
-              onTouchStart={() => { userScrolledAtRef.current = Date.now(); }}
-              className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 pb-4"
+              className={lane !== "subs" ? "flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-3 pt-2 pb-4" : "hidden"}
             >
-              <div className={lane === "subs" ? "space-y-2" : "hidden"}>
-                {(() => {
-                  const spks = [...new Set(p.segments.map((x) => x.speaker ?? "0"))].sort();
-                  const idsOf = (spk: string | null) => p.segments.filter((x) => spk === null || (x.speaker ?? "0") === spk).map((x) => x.id);
-                  const toggleMany = (ids: string[]) => setSelSegs((prev) => {
-                    const next = new Set(prev), all = ids.length > 0 && ids.every((i) => next.has(i));
-                    ids.forEach((i) => (all ? next.delete(i) : next.add(i)));
-                    return next;
-                  });
-                  const chip = "px-2 py-0.5 rounded-md text-[11px] border border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-muted)] hover:text-[var(--color-text)] hover:border-[var(--color-accent)] transition-colors";
-                  return (
-                    <div className="sticky top-0 z-20 -mx-3 px-3 pt-1 pb-2 mb-1 space-y-1.5 bg-[var(--color-surface)] border-b border-[var(--color-border)]">
-                      <div className="flex flex-wrap items-center gap-1">
-                        <span className="text-[10px] uppercase tracking-wider text-[var(--color-muted)] mr-0.5">{t("sel.pick")}</span>
-                        <button onClick={() => toggleMany(idsOf(null))} className={chip}>{t("sel.all")}</button>
-                        {spks.length > 1 && spks.map((spk) => <button key={spk} onClick={() => toggleMany(idsOf(spk))} className={chip}>{spk !== "0" ? spk : "SPK 0"}</button>)}
-
-                        <div className="ml-auto inline-flex items-center gap-1.5 shrink-0">
-                          <button onClick={handleSaveSubtitles} title="Сохранить субтитры в файл (.srt)"
-                            className="inline-flex items-center justify-center gap-1 p-1 px-1.5 rounded-md bg-[var(--color-surface-2)] border border-[var(--color-border)] text-[var(--color-text)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] transition-colors shrink-0">
-                            <Save size={13} />
-                            <span className="text-[10px] font-bold">SRT</span>
-                          </button>
-                          <button onClick={handleSaveAss} title="Сохранить субтитры в файл (.ass)"
-                            className="inline-flex items-center justify-center gap-1 p-1 px-1.5 rounded-md bg-[var(--color-surface-2)] border border-[var(--color-border)] text-[var(--color-text)] hover:border-[var(--color-accent)] hover:text-[var(--color-accent)] transition-colors shrink-0">
-                            <Save size={13} />
-                            <span className="text-[10px] font-bold">ASS</span>
-                          </button>
-                          <label title="Импортировать файл субтитров (.srt, .ass, .vtt)" className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-[var(--color-accent)] text-[var(--color-on-accent)] font-semibold cursor-pointer hover:brightness-110 transition shrink-0">
-                            <Upload size={12} />
-                            <span>{t("import.importShort")}</span>
-                            <input type="file" accept=".srt,.ass,.vtt,.sub,.txt" onChange={(e) => { const f = e.target.files?.[0]; if (f) handleImportSubtitles(f); e.target.value = ""; }} className="hidden" />
-                          </label>
-                        </div>
-                      </div>
-                      {subsViewMode === "cards" && selSegs.size > 0 && (
-                        <div className="flex flex-col gap-1.5 rounded-lg border border-[var(--color-accent)]/50 bg-[color-mix(in_oklab,var(--color-accent)_8%,transparent)] px-2 py-1.5">
-                          <div className="flex items-center justify-between">
-                            <span className="text-[12px] font-medium">{selSegs.size} {t("sel.count")}</span>
-                            <button onClick={() => setSelSegs(new Set())} className="text-[var(--color-muted)] hover:text-[var(--color-text)] transition-colors"><X size={14} /></button>
-                          </div>
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <select value="" onChange={(e) => { if (e.target.value) { doBulkSetSpeaker(e.target.value); e.target.value = ""; } }} disabled={regenId !== null}
-                              title={t("sel.spkHint")}
-                              className="bg-[var(--color-surface-2)] border border-[var(--color-border)] text-[12px] rounded-md px-1.5 py-1 text-[var(--color-text)] focus:border-[var(--color-accent)] outline-none transition-colors cursor-pointer disabled:opacity-40">
-                              <option value="">{t("sel.spkPlaceholder")}</option>
-                              {speakers.map((spk) => <option key={spk} value={spk}>SPK {spk}</option>)}
-                              <option value="__new__">{t("sel.spkNew")}</option>
-                            </select>
-                            <button onClick={() => bulkSeg("keep_segments", { keep: true })} disabled={regenId !== null}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--color-surface-2)] text-[12px] hover:text-[var(--color-accent)] disabled:opacity-40 transition-colors"><Music size={13} />{t("sel.keep")}</button>
-                            <button onClick={() => bulkSeg("hide_segments", { hidden: true })} disabled={regenId !== null}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--color-surface-2)] text-[12px] hover:text-[var(--color-accent)] disabled:opacity-40 transition-colors"><EyeOff size={13} />{t("sel.hide")}</button>
-                            <button onClick={doBulkRegen} disabled={regenId !== null} title={t("sel.regenHint")}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--color-surface-2)] text-[12px] hover:text-[var(--color-accent)] disabled:opacity-40 transition-colors">
-                              {regenId === "__bulk__" ? <Loader2 size={13} className="animate-spin" /> : <RotateCw size={13} />}
-                              <span>{t("sel.regen")}</span>
-                            </button>
-                            <button onClick={() => bulkSeg("del_segments")} disabled={regenId !== null}
-                              className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-[var(--color-surface-2)] text-[12px] hover:text-[#ef4444] disabled:opacity-40 transition-colors"><Trash2 size={13} /></button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })()}
-                {subsViewMode === "table" ? (
-                  <div className="rounded-lg border border-[var(--color-border)] overflow-hidden divide-y divide-[var(--color-border)]/40 bg-[var(--color-surface)] select-none">
-                    {p.segments.map((seg, idx) => {
-                      const isSelected = selSegs.has(seg.id);
-                      const isCurrent = seg.id === activeId;
-                      const actorName = seg.speaker && seg.speaker !== "0" ? seg.speaker : "";
-                      return (
-                        <div
-                          key={seg.id}
-                          ref={isCurrent ? activeRef : undefined}
-                          onMouseDown={(e) => handleRowMouseDown(idx, seg.id, e)}
-                          onMouseEnter={() => handleRowMouseEnter(idx)}
-                          onDoubleClick={() => {
-                            userScrolledAtRef.current = 0;
-                            prevActiveIdRef.current = null;
-                            onSeek(seg.start);
-                          }}
-                          className={`flex items-center gap-2 px-2.5 py-1 text-[11px] cursor-pointer transition-colors ${
-                            isSelected
-                              ? "bg-[var(--color-accent)]/20 text-[var(--color-text)] ring-1 ring-inset ring-[var(--color-accent)]/50"
-                              : isCurrent
-                              ? "bg-[var(--color-surface-2)] text-[var(--color-text)]"
-                              : "hover:bg-[var(--color-surface-2)]/60 text-[var(--color-muted)] hover:text-[var(--color-text)]"
-                          }`}
-                        >
-                          <span className="mono text-[10px] w-6 shrink-0 opacity-50 font-bold">#{idx + 1}</span>
-                          {(!seg.dirty && Boolean(seg.ckpt)) && <span title="Озвучено" className="inline-flex items-center"><Check size={11} className="text-emerald-400 shrink-0" strokeWidth={2.5} /></span>}
-                          <span className="mono text-[9.5px] shrink-0 opacity-60 w-11 tabnum">{fmtT(seg.start)}</span>
-                          <input
-                            type="text"
-                            value={seg.tgt_text ?? seg.src_text ?? ""}
-                            onChange={(e) => patchSeg(seg.id, e.target.value)}
-                            onBlur={(e) => { burstRef.current = null; persistSeg(seg.id, e.target.value); }}
-                            onKeyDown={(e) => {
-                              if (e.key === "Enter") {
-                                (e.target as HTMLInputElement).blur();
-                              }
-                            }}
-                            onMouseDown={(e) => e.stopPropagation()}
-                            title={`${seg.tgt_text || seg.src_text || ""}\n\n(Двойной клик по строке — перейти к видео)`}
-                            placeholder="Текст перевода…"
-                            className="flex-1 min-w-0 bg-transparent border border-transparent hover:border-[var(--color-border)] focus:border-[var(--color-accent)] focus:bg-[var(--color-surface)] rounded px-1.5 py-0.5 text-[11.5px] text-[var(--color-text)] focus:outline-none transition-colors truncate"
-                          />
-                          <div className="shrink-0" onMouseDown={(e) => e.stopPropagation()}>
-                            <button
-                              type="button"
-                              onMouseDown={(e) => e.stopPropagation()}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                const targetIds = (selSegs.has(seg.id) || selSegs.size > 1) && selSegs.size > 0 ? [...selSegs] : [seg.id];
-                                setActorPickerState({ targetIds, x: rect.left, y: rect.bottom + 4 });
-                              }}
-                              className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-medium border transition-colors max-w-[110px] truncate ${
-                                actorName
-                                  ? "bg-[var(--color-surface-2)] text-emerald-400 border-emerald-500/30 hover:border-emerald-500/60 font-semibold"
-                                  : "bg-transparent text-[var(--color-muted)] border-dashed border-[var(--color-border)] hover:border-[var(--color-muted)] hover:text-[var(--color-text)]"
-                              }`}
-                              title={actorName ? `Актёр: ${actorName}` : "Назначить актёра"}
-                            >
-                              <span className="truncate">{actorName || t("voice.noActor", "+ Актёр")}</span>
-                              <ChevronDown size={10} className="opacity-50 shrink-0" />
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {p.segments.map((seg, idx) => {
-                      const on = seg.id === activeId;
-                      const isRegen = Boolean(seg.extra?.regenerated);
-                      let donorDisplayNum: string | number | null = null;
-                      if (seg.voice && (seg.voice.startsWith("donor:") || seg.voice.startsWith("clone:"))) {
-                        const donorKey = seg.voice.replace(/^(donor|clone):/, "");
-                        const donorIdx = p.segments.findIndex((s) => s.id === donorKey);
-                        donorDisplayNum = donorIdx !== -1 ? donorIdx + 1 : donorKey;
-                      }
-
-                      return (
-                        <SubtitleCard
-                          key={seg.id}
-                          seg={seg}
-                          idx={idx}
-                          totalSegs={p.segments.length}
-                          on={on}
-                          isRegen={isRegen}
-                          isSelected={selSegs.has(seg.id)}
-                          isRegenerating={regenId === seg.id}
-                          isSolo={soloPlayingId === seg.id}
-                          isAnyRegen={regenId !== null}
-                          speakers={speakers}
-                          donorDisplayNum={donorDisplayNum}
-                          fmtT={fmtT}
-                          activeRef={on ? activeRef : undefined}
-                          onScrub={(start) => {
-                            userScrolledAtRef.current = 0;
-                            prevActiveIdRef.current = null;
-                            onSeek(start);
-                          }}
-                          onMoveUp={() => moveSeg(seg.id, "up")}
-                          onMoveDown={() => moveSeg(seg.id, "down")}
-                          onToggleSelect={() => setSelSegs((prev) => { const n = new Set(prev); n.has(seg.id) ? n.delete(seg.id) : n.add(seg.id); return n; })}
-                          onVoiceMenu={(rect) => setVoiceMenuSeg(voiceMenuSeg?.id === seg.id ? null : { id: seg.id, x: rect.left, y: rect.bottom + 4 })}
-                          onPlay={() => playSeg(seg)}
-                          onPlaySolo={() => playSoloSeg(seg.id)}
-                          onRegen={() => doRegen(seg.id)}
-                          onKeep={() => doKeepSeg(seg.id)}
-                          onHide={() => doHideSeg(seg.id)}
-                          onDel={() => doDelSeg(seg.id)}
-                          onPatchText={(val) => patchSeg(seg.id, val)}
-                          onPersistText={(val) => { burstRef.current = null; persistSeg(seg.id, val); }}
-                          onSplitAtTextCursor={(textarea) => handleSplitAtTextCursor(seg, textarea)}
-                          onTimingBlur={async (field, val) => {
-                            setRendered(false);
-                            try { setProject(await api.patch(pid, { op: "segment", id: seg.id, [field]: val })); bump(); } catch (err) { await surfaceErr(err); }
-                          }}
-                          onSpeakerChange={async (rawVal) => {
-                            let val = rawVal;
-                            if (val === "__new__") {
-                              const nums = p.segments.map((x) => parseInt(x.speaker ?? "", 10)).filter((n) => !isNaN(n));
-                              val = String(nums.length ? Math.max(...nums) + 1 : 1);
-                            }
-                            setRendered(false);
-                            try { setProject(await api.patch(pid, { op: "segment", id: seg.id, speaker: val })); bump(); } catch (err) { await surfaceErr(err); }
-                          }}
-                        />
-                      );
-                    })}
-                  </div>
-                )}
-                <button onClick={addSeg} disabled={regenId !== null} title={t("seg.addHint")}
-                  className="w-full mt-1 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl border border-dashed border-[var(--color-border)] text-[12px] text-[var(--color-muted)] hover:text-[var(--color-accent)] hover:border-[var(--color-accent)] disabled:opacity-40 transition-colors">
-                  <Plus size={14} />{t("seg.add")}
-                </button>
-                <label title="Загрузить готовые субтитры из файла (.srt, .ass)"
-                  className="w-full mt-1.5 inline-flex items-center justify-center gap-1.5 py-2 rounded-xl border border-dashed border-[var(--color-border)] text-[12px] text-[var(--color-muted)] hover:text-[var(--color-accent)] hover:border-[var(--color-accent)] cursor-pointer transition-colors">
-                  <Upload size={14} /> Импортировать субтитры (.srt, .ass)
-                  <input id="subtitles-file-input" type="file" accept=".srt,.ass,.vtt,.sub,.txt" onChange={(e) => { const f = e.target.files?.[0]; if (f) handleImportSubtitles(f); e.target.value = ""; }} className="hidden" />
-                </label>
-              </div>
-              <div className={lane === "blur" ? "space-y-2" : "hidden"}>
-                <Toggle label={t("blur.on")} on={p.render.blur} onClick={() => branch("blur_enable", { on: !p.render.blur })} />
-                {p.render.blur && (
-                  <div className="py-1">
-                    <div className="flex items-center justify-between mb-1">
-                      <span className="mono text-[10px] text-[var(--color-muted)]">{t("editor.blurStrength")}</span>
-                      <span className="mono text-[10px] text-[var(--color-text)] font-semibold">{blurSigmaDraft ?? p.render.blur_sigma ?? 60} σ</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={5}
-                      max={150}
-                      step={5}
-                      value={blurSigmaDraft ?? p.render.blur_sigma ?? 60}
-                      onChange={(e) => setBlurSigmaDraft(parseInt(e.target.value))}
-                      onPointerUp={async () => {
-                        if (blurSigmaDraft != null) {
-                          await branch("blur_enable", { on: p.render.blur, sigma: blurSigmaDraft });
-                          setBlurSigmaDraft(null);
-                        }
-                      }}
-                      className="w-full accent-[var(--color-accent)] cursor-pointer"
-                    />
-                  </div>
-                )}
-                <div className={p.render.blur ? "" : "opacity-40 pointer-events-none"}>
-                  <div className="flex items-center justify-between mt-2 mb-1.5">
-                    <span className="mono text-[10px] text-[var(--color-muted)]">{blurAll ? `${t("blur.all")} · ${(p.captions.blur_boxes || []).length}` : t("blur.frame")}</span>
-                    <button onClick={() => setBlurAll(!blurAll)} className="mono text-[10px] text-[var(--color-accent)] hover:underline">
-                      {blurAll ? t("blur.frame") : `${t("blur.all")} (${(p.captions.blur_boxes || []).length})`}
-                    </button>
-                  </div>
-                  {(p.captions.blur_boxes || []).length > 0 && (
-                    <div className="flex items-center gap-1.5 mb-1.5">
-                      <button onClick={() => setSelBlurs((prev) => prev.size === (p.captions.blur_boxes || []).length ? new Set() : new Set((p.captions.blur_boxes || []).map((_, i) => i)))}
-                        className="px-2 py-0.5 rounded-md text-[11px] border border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-muted)] hover:text-[var(--color-text)] hover:border-[var(--color-accent)] transition-colors">{t("sel.all")}</button>
-                      {selBlurs.size > 0 && (<>
-                        <span className="text-[11px] text-[var(--color-muted)]">{selBlurs.size} {t("sel.count")}</span>
-                        <button onClick={() => bulkDelIdx("del_blurs", selBlurs, () => setSelBlurs(new Set()))}
-                          className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-[var(--color-surface-2)] hover:text-[#ef4444] transition-colors"><Trash2 size={12} /></button>
-                      </>)}
-                    </div>
-                  )}
-                  <div className="space-y-1 max-h-[46vh] overflow-y-auto pr-1">
-                    {(p.captions.blur_boxes || []).map((b, i) => ({ b, i }))
-                      .filter(({ b }) => blurAll || (scrub >= b.t0 - 0.6 && scrub <= b.t1 + 0.4))
-                      .map(({ b, i }) => (
-                        <div key={i} onClick={() => { setSelBlur(i); onSeek(Math.max(b.t0, 0)); }}
-                          className={`flex items-center gap-2 mono text-[10px] rounded px-2 py-1 cursor-pointer transition-colors ${selBlur === i ? "bg-[color-mix(in_oklab,var(--color-accent)_18%,transparent)] text-[var(--color-text)] ring-1 ring-[var(--color-accent)]" : "text-[var(--color-muted)] bg-[var(--color-surface-2)]/40 hover:text-[var(--color-text)]"} ${b.hidden ? "opacity-50" : ""} ${selBlurs.has(i) ? "ring-1 ring-[var(--color-accent)]" : ""}`}>
-                          <button onClick={(e) => { e.stopPropagation(); setSelBlurs((prev) => { const n = new Set(prev); n.has(i) ? n.delete(i) : n.add(i); return n; }); }}
-                            className={`grid place-items-center w-3.5 h-3.5 rounded-sm shrink-0 border transition-colors ${selBlurs.has(i) ? "bg-[var(--color-accent)] border-[var(--color-accent)] text-[var(--color-on-accent)]" : "border-[var(--color-border)] hover:border-[var(--color-accent)]"}`}>{selBlurs.has(i) && <Check size={9} />}</button>
-                          <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, hidden: !b.hidden }); }}
-                            title={b.hidden ? t("blur.show") : t("blur.hide")}
-                            className="shrink-0 hover:text-[var(--color-accent)] transition-colors">{b.hidden ? <EyeOff size={12} /> : <Eye size={12} />}</button>
-                          <span className="flex-1 truncate">#{i + 1} · {b.w}×{b.h} · {fmtT(b.t0)}{b.hidden ? ` · ${t("blur.off")}` : ""}</span>
-                          {b.fill && (
-                            <input type="color" value={b.fill} onClick={(e) => e.stopPropagation()}
-                              onChange={(e) => { e.stopPropagation(); branch("blur", { idx: i, fill: e.target.value }); }}
-                              title={t("blur.fillColor")} className="w-4 h-4 shrink-0 p-0 border-0 bg-transparent rounded cursor-pointer" />
-                          )}
-                          <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, fill: b.fill ? null : "#000000" }); }}
-                            title={b.fill ? t("blur.modeFill") : t("blur.modeBlur")}
-                            className="shrink-0 hover:text-[var(--color-accent)] transition-colors">{b.fill ? <Square size={12} /> : <Droplet size={12} />}</button>
-                          <span className="inline-flex rounded border border-[var(--color-border)] overflow-hidden shrink-0">
-                            <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, t0: Math.max(scrub, 0) }); }} title={t("edit.setStart")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ChevronFirst size={13} /></button>
-                            <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, t1: scrub }); }} title={t("edit.setEnd")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ChevronLast size={13} /></button>
-                            <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, t0: 0 }); }} title={t("edit.startVideo")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ArrowLeftToLine size={13} /></button>
-                            <button onClick={(e) => { e.stopPropagation(); branch("blur", { idx: i, t1: p.meta.duration || 0 }); }} title={t("edit.endVideo")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ArrowRightToLine size={13} /></button>
-                          </span>
-                          <button onClick={(e) => { e.stopPropagation(); branch("blur_del", { idx: i }); setSelBlur(null); }} className="shrink-0 hover:text-[var(--color-warn)] transition-colors"><Trash2 size={12} /></button>
-                        </div>
-                      ))}
-                    {!(p.captions.blur_boxes || []).some((b) => blurAll || (scrub >= b.t0 - 0.6 && scrub <= b.t1 + 0.4)) &&
-                      <div className="text-[11px] text-[var(--color-muted)]/50 py-3 text-center">—</div>}
-                  </div>
-                  <button onClick={async () => { const fresh = await branch("blur_add", { x: Math.round((p.meta.width || 0) * 0.25), y: Math.round((p.meta.height || 0) * 0.45), w: Math.round((p.meta.width || 0) * 0.5), h: Math.round((p.meta.height || 0) * 0.08), t0: Math.max(0, scrub - 1), t1: scrub + 2 }); if (fresh) setSelBlur((fresh.captions.blur_boxes || []).length - 1); }}
-                    className="w-full mt-1.5 inline-flex items-center justify-center gap-1.5 text-[12px] py-1.5 rounded-lg border border-dashed border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-text)] transition-colors">
-                    <Plus size={13} /> {t("blur.add")}
-                  </button>
-                </div>
-              </div>
-              <div className={lane === "titles" ? "space-y-2" : "hidden"}>
-                {!(p.captions.titles || []).length && <div className="text-[11px] text-[var(--color-muted)]/50 py-3 text-center">—</div>}
-                {(p.captions.titles || []).length > 0 && (
-                  <div className="flex items-center gap-1.5 mb-1">
-                    <button onClick={() => setSelTitles((prev) => prev.size === (p.captions.titles || []).length ? new Set() : new Set((p.captions.titles || []).map((_, i) => i)))}
-                      className="px-2 py-0.5 rounded-md text-[11px] border border-[var(--color-border)] bg-[var(--color-surface-2)] text-[var(--color-muted)] hover:text-[var(--color-text)] hover:border-[var(--color-accent)] transition-colors">{t("sel.all")}</button>
-                    {selTitles.size > 0 && (<>
-                      <span className="text-[11px] text-[var(--color-muted)]">{selTitles.size} {t("sel.count")}</span>
-                      <button onClick={() => bulkDelIdx("del_titles", selTitles, () => setSelTitles(new Set()))}
-                        className="ml-auto inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] bg-[var(--color-surface-2)] hover:text-[#ef4444] transition-colors"><Trash2 size={12} /></button>
-                    </>)}
-                  </div>
-                )}
-                {(p.captions.titles || []).map((ti, i) => (
-                  <div key={`${ti.start}_${ti.end}_${i}`} onClick={() => { setSelTitle(i); onSeek(Math.max(ti.start, 0)); }}
-                    className={`rounded-xl p-2.5 bg-[var(--color-surface-2)]/50 cursor-pointer transition-shadow ${selTitle === i ? "ring-1 ring-[var(--color-accent)]" : ""}`}>
-                    <div className="flex items-center gap-2 mono text-[10px] text-[var(--color-muted)] mb-1.5">
-                      <button onClick={() => setSelTitles((prev) => { const n = new Set(prev); n.has(i) ? n.delete(i) : n.add(i); return n; })}
-                        className={`grid place-items-center w-3.5 h-3.5 rounded-sm shrink-0 border transition-colors ${selTitles.has(i) ? "bg-[var(--color-accent)] border-[var(--color-accent)] text-[var(--color-on-accent)]" : "border-[var(--color-border)] hover:border-[var(--color-accent)]"}`}>{selTitles.has(i) && <Check size={9} />}</button>
-                      <span className="tabnum">{fmtT(ti.start)} → {fmtT(ti.end)}</span>
-                      <button onClick={(e) => { e.stopPropagation(); branch("title_del", { idx: i }); setSelTitle(null); }} className="ml-auto hover:text-[var(--color-warn)] transition-colors" title="delete"><Trash2 size={12} /></button>
-                    </div>
-                    <input value={ti.tgt || ti.text} onChange={(e) => titleText(i, e.target.value)} onClick={(e) => e.stopPropagation()}
-                      onBlur={async (e) => { burstRef.current = null; setRendered(false); try { setProject(await api.patch(pid, { op: "title", idx: i, text: e.target.value, tgt: e.target.value })); bump(); } catch (err) { await surfaceErr(err); } }}
-                      className="w-full bg-[var(--color-bg)]/60 border border-[var(--color-border)] rounded p-1.5 text-[13px] focus:border-[var(--color-accent)] focus:outline-none transition-colors" />
-                    <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
-                      <button onClick={() => branch("title", { idx: i, bold: !ti.bold })}
-                        className={`text-[11px] font-bold px-2 py-0.5 rounded border transition-colors ${ti.bold ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-border)] text-[var(--color-muted)]"}`}>{t("style.bold")}</button>
-                      <button onClick={() => branch("title", { idx: i, italic: !ti.italic })}
-                        className={`text-[11px] italic px-2 py-0.5 rounded border transition-colors ${ti.italic ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-border)] text-[var(--color-muted)]"}`}>{t("style.italic")}</button>
-                      <button onClick={() => branch("title", { idx: i, uppercase: !ti.uppercase })} title={t("style.caps")}
-                        className={`text-[11px] font-semibold px-2 py-0.5 rounded border transition-colors ${ti.uppercase ? "border-[var(--color-accent)] text-[var(--color-accent)]" : "border-[var(--color-border)] text-[var(--color-muted)]"}`}>AA</button>
-                      <input type="color" value={ti.color || "#FFFFFF"} onChange={(e) => branch("title", { idx: i, color: e.target.value })}
-                        title={t("style.color")} className="w-7 h-6 rounded bg-transparent cursor-pointer border border-[var(--color-border)]" />
-                      <input type="color" value={ti.outline || "#000000"} onChange={(e) => branch("title", { idx: i, outline: e.target.value })}
-                        title={t("style.outline")} className="w-7 h-6 rounded bg-transparent cursor-pointer border border-dashed border-[var(--color-border)]" />
-                      <input key={`ow${i}-${ti.outline_w ?? "a"}`} type="number" min={0} max={20} defaultValue={ti.outline_w ?? undefined} placeholder={t("style.outlineW")} title={t("style.outlineWFull")}
-                        onBlur={(e) => branch("title", { idx: i, outline_w: e.target.value === "" ? null : parseInt(e.target.value) })}
-                        className="w-12 bg-[var(--color-surface-2)] border border-dashed border-[var(--color-border)] rounded px-1 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none" />
-                      <select value={ti.shadow_dir ?? ""} title={t("style.shadow")}
-                        onChange={(e) => branch("title", { idx: i, shadow_dir: e.target.value === "" ? null : parseInt(e.target.value) })}
-                        className="bg-[var(--color-surface-2)] border border-dashed border-[var(--color-border)] rounded px-1 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none">
-                        {SHADOW_DIRS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
-                      </select>
-                      <input key={`sz${i}-${ti.size_px ?? "a"}`} type="number" min={12} max={300} defaultValue={ti.size_px ?? undefined} placeholder="px" title={t("style.size")}
-                        onBlur={(e) => branch("title", { idx: i, size_px: e.target.value ? parseInt(e.target.value) : null })}
-                        className="w-12 bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded px-1 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none" />
-                      <select value={ti.font || ""} onChange={(e) => branch("title", { idx: i, font: e.target.value })}
-                        className="bg-[var(--color-surface-2)] border border-[var(--color-border)] rounded px-1.5 py-0.5 text-[11px] focus:border-[var(--color-accent)] focus:outline-none">
-                        <option value="">{t("style.font")}</option>
-                        {Object.keys(fonts).map((f) => <option key={f} value={f}>{f}</option>)}
-                      </select>
-                      <span className="inline-flex rounded border border-[var(--color-border)] overflow-hidden">
-                        {([["left", AlignLeft, "edit.alignLeft"], ["center", AlignCenter, "edit.alignCenter"], ["right", AlignRight, "edit.alignRight"]] as const).map(([a, Ic, k]) => (
-                          <button key={a} onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, align: a }); }} title={t(k)}
-                            className={`px-1.5 py-1 transition-colors ${(ti.align || "center") === a ? "bg-[var(--color-accent)] text-[var(--color-on-accent)]" : "text-[var(--color-muted)] hover:text-[var(--color-text)]"}`}><Ic size={12} /></button>
-                        ))}
-                      </span>
-                      <span className="inline-flex rounded border border-[var(--color-border)] overflow-hidden shrink-0">
-                        <button onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, start: scrub }); }} title={t("edit.setStart")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ChevronFirst size={13} /></button>
-                        <button onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, end: scrub }); }} title={t("edit.setEnd")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ChevronLast size={13} /></button>
-                        <button onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, start: 0 }); }} title={t("edit.startVideo")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ArrowLeftToLine size={13} /></button>
-                        <button onClick={(e) => { e.stopPropagation(); branch("title", { idx: i, end: p.meta.duration || 0 }); }} title={t("edit.endVideo")} className="px-1.5 py-1 text-[var(--color-muted)] hover:text-[var(--color-accent)] transition-colors"><ArrowRightToLine size={13} /></button>
-                      </span>
-                    </div>
-                  </div>
-                ))}
-                <button onClick={async () => { const fresh = await branch("title_add", { text: "Title", x: Math.round((p.meta.width || 0) * 0.15), y: Math.round((p.meta.height || 0) * 0.4), w: Math.round((p.meta.width || 0) * 0.7), h: Math.round((p.meta.height || 0) * 0.1), t0: Math.max(0, scrub - 0.5), t1: scrub + 3 }); if (fresh) setSelTitle((fresh.captions.titles || []).length - 1); }}
-                  className="w-full inline-flex items-center justify-center gap-1.5 text-[12px] py-1.5 rounded-lg border border-dashed border-[var(--color-border)] text-[var(--color-muted)] hover:border-[var(--color-accent)] hover:text-[var(--color-text)] transition-colors">
-                  <Plus size={13} /> {t("titles.add")}
-                </button>
-              </div>
+              <BlurLaneContent
+                visible={lane === "blur"}
+                p={p}
+                blurAll={blurAll}
+                setBlurAll={setBlurAll}
+                selBlur={selBlur}
+                setSelBlur={setSelBlur}
+                selBlurs={selBlurs}
+                setSelBlurs={setSelBlurs}
+                blurSigmaDraft={blurSigmaDraft}
+                setBlurSigmaDraft={setBlurSigmaDraft}
+                onSeek={cbSeek}
+                branch={branch}
+                bulkDelIdx={bulkDelIdx}
+              />
+              <TitlesLaneContent
+                visible={lane === "titles"}
+                pid={pid}
+                p={p}
+                fonts={fonts}
+                selTitle={selTitle}
+                setSelTitle={setSelTitle}
+                selTitles={selTitles}
+                setSelTitles={setSelTitles}
+                onSeek={cbSeek}
+                titleText={titleText}
+                burstRef={burstRef}
+                setRendered={setRendered}
+                setProject={setProject}
+                bump={bump}
+                surfaceErr={surfaceErr}
+                branch={branch}
+                bulkDelIdx={bulkDelIdx}
+              />
             </div>
           </>
         ) : (
@@ -7538,7 +7174,7 @@ function Editor() {
                 <button onClick={async () => {
                   const nums = p.segments.map((x) => parseInt(x.speaker ?? "", 10)).filter((n) => !isNaN(n));
                   const nid = String(nums.length ? Math.max(...nums) + 1 : 1);
-                  const targets = selSegs.size ? [...selSegs] : (() => { const act = p.segments.find((s) => scrub >= s.start && scrub <= s.end); return act ? [act.id] : []; })();
+                  const targets = selSegs.size ? [...selSegs] : (() => { const curT = usePlaybackStore.getState().scrub; const act = p.segments.find((s) => curT >= s.start && curT <= s.end); return act ? [act.id] : []; })();
                   if (!targets.length) { pushActivity(t("voice.addSpeakerPick"), "work"); return; }
                   setRendered(false);
                   try {

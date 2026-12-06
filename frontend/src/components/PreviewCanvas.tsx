@@ -4,11 +4,12 @@
 // 2. Единый оверлей субтитров (DOM Overlay) со всеми 26 пресетами, пословным караоке и динамическим блюром
 //    отображается в любом состоянии плеера (0% мерцания, 100% стабильность шрифтов).
 // 3. На паузе поверх субтитров отображаются направляющая линия высоты и рамки масок блюра/титров (Konva).
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Stage, Layer, Rect, Line, Transformer } from "react-konva";
 import type Konva from "konva";
 import { api, type Project, type SubStyle } from "../lib/api";
 import { useStore } from "../store";
+import { usePlaybackStore } from "../lib/playbackStore";
 import { stripHiggsTags } from "./HiggsTagMenu";
 import { useVideoLifecycle, type SeekRequest } from "../hooks/useVideoLifecycle";
 
@@ -16,7 +17,7 @@ type Lane = "subs" | "blur" | "titles";
 type Props = {
   pid: string;
   project: Project;
-  scrub: number;
+  scrub?: number;
   rendered: boolean;
   lane: Lane;
   playing?: boolean;
@@ -243,7 +244,7 @@ function planPages(
 export default function PreviewCanvas({
   pid,
   project,
-  scrub,
+  scrub: scrubProp,
   rendered,
   lane,
   playing = false,
@@ -273,11 +274,13 @@ export default function PreviewCanvas({
   const sx = disp.w / vw, sy = disp.h / vh;
   // One real media resource: edits/rev must not recreate or seek the decoder.
   const previewSrc = rendered ? api.outputUrl(pid) : api.sourceVideoUrl(pid);
+  const [initialRequestedTime] = useState<number>(() => scrubProp ?? usePlaybackStore.getState().scrub);
+  const requestedTime = scrubProp ?? initialRequestedTime;
 
   const { videoRef, mediaReady, error: mediaError, retry } = useVideoLifecycle({
     src: previewSrc,
     playing,
-    requestedTime: scrub,
+    requestedTime,
     seekRequest,
     muted: audioMuted,
     volume: vol,
@@ -332,8 +335,6 @@ export default function PreviewCanvas({
     } else trRef.current?.nodes([]);
   }, [sel, selT, lane, disp, project]);
 
-  useEffect(() => { setGuide(null); }, [scrub, lane]);
-
   async function patch(edit: Record<string, unknown>) {
     setBusy(true);
     try { const fresh = await api.patch(pid, edit); onChanged(fresh); bump(); } finally { setBusy(false); }
@@ -360,15 +361,137 @@ export default function PreviewCanvas({
     return { x: Math.round(n.x() / sx), y: Math.round(n.y() / sy), w, h };
   };
 
+  return (
+    <div ref={wrap} className="fs-canvas-wrap relative w-full h-full min-h-0 overflow-hidden grid place-items-center bg-black/40 rounded-xl">
+      <div className="relative overflow-hidden rounded-lg" style={{ width: disp.w, height: disp.h }}>
+        <>
+          <video ref={videoRef} playsInline muted={audioMuted} preload="auto" className="absolute inset-0 w-full h-full rounded-lg object-contain bg-black" />
+          {!mediaReady && (
+            <div className="absolute inset-0 z-30 grid place-items-center bg-black/80 pointer-events-none">
+              <span className="text-xs text-white/70">{mediaError ? "Видео не загрузилось" : "Загрузка видео…"}</span>
+            </div>
+          )}
+          {mediaError && (
+            <button type="button" className="absolute z-40 bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-white/10 text-xs text-white" onClick={retry}>Повторить</button>
+          )}
+          {!rendered && disp.w > 0 && (
+            <PreviewDomOverlay
+              project={project}
+              scrubProp={scrubProp}
+              disp={disp}
+              vw={vw}
+              vh={vh}
+              sx={sx}
+              sy={sy}
+              subY={subY}
+              ss={ss}
+              isOriginalPreset={isOriginalPreset}
+              preset={preset}
+            />
+          )}
+          {disp.w > 0 && (
+            <div className={playing ? "hidden" : "absolute inset-0 z-20"}>
+              <PreviewKonvaStage
+                disp={disp}
+                vw={vw}
+                vh={vh}
+                sx={sx}
+                sy={sy}
+                subY={subY}
+                lane={lane}
+                playing={playing}
+                scrubProp={scrubProp}
+                blurs={blurs}
+                titles={titles}
+                sel={sel}
+                setSel={setSel}
+                selT={selT}
+                setSelT={setSelT}
+                guide={guide}
+                setGuide={setGuide}
+                centerGuide={centerGuide}
+                readRect={readRect}
+                patch={patch}
+                trRef={trRef}
+                boxRefs={boxRefs}
+                titleRefs={titleRefs}
+              />
+            </div>
+          )}
+        </>
+        {busy && (
+          <div className="absolute top-2 right-2 text-[11px] text-[var(--color-accent-2)] bg-black/60 px-2 py-0.5 rounded">
+            updating…
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+const PreviewDomOverlay = memo(function PreviewDomOverlay({
+  project,
+  scrubProp,
+  disp,
+  vw,
+  vh,
+  sx,
+  sy,
+  subY,
+  ss,
+  isOriginalPreset,
+  preset,
+}: {
+  project: Project;
+  scrubProp?: number;
+  disp: { w: number; h: number };
+  vw: number;
+  vh: number;
+  sx: number;
+  sy: number;
+  subY: number;
+  ss: Partial<SubStyle>;
+  isOriginalPreset: boolean;
+  preset: (typeof PRESET_LOOKS)[string] | null;
+}) {
+  const storeScrub = usePlaybackStore((s) => s.scrub);
+  const scrub = scrubProp ?? storeScrub;
+
   const subsBurnOn = project.subs.burn !== false;
   const subsMode = project.subs.mode || "translate";
-  const activeRawSeg = (project.segments || []).find((s) => !s.hidden && scrub >= s.start && scrub <= s.end);
+  const segments = project.segments || [];
 
-  const activeSegText = (() => {
+  const activeRawSeg = useMemo(() => {
+    const n = segments.length;
+    if (n === 0) return undefined;
+    let lo = 0;
+    let hi = n - 1;
+    let cand = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (segments[mid].start <= scrub) {
+        cand = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (cand >= 0) {
+      const c = segments[cand];
+      if (!c.hidden && scrub >= c.start && scrub <= c.end) return c;
+      for (let i = cand - 1; i >= Math.max(0, cand - 8); i--) {
+        const prev = segments[i];
+        if (!prev.hidden && scrub >= prev.start && scrub <= prev.end) return prev;
+      }
+    }
+    return segments.find((s) => !s.hidden && scrub >= s.start && scrub <= s.end);
+  }, [segments, scrub]);
+
+  const activeSegText = useMemo(() => {
     if (!subsBurnOn || subsMode === "none" || !activeRawSeg) return null;
     if (subsMode === "transcribe") return stripHiggsTags(activeRawSeg.src_text || "");
     return stripHiggsTags(activeRawSeg.tgt_text || activeRawSeg.src_text || "");
-  })();
+  }, [subsBurnOn, subsMode, activeRawSeg]);
 
   const activeTitles = (project.captions.titles || []).filter((ti) => scrub >= ti.start && scrub <= ti.end);
   const activeBlurs = project.render.blur
@@ -383,8 +506,6 @@ export default function PreviewCanvas({
   const plateColor = preset?.plate_c || ss.plate_color || "rgba(0,0,0,0.75)";
   const plateType = preset?.plate || (ss.plate ? "box" : "none");
 
-  // Кинематографический оптический масштаб: в точности повторяет геометрию libass (FreeType)
-  // При 1080p стандартный размер составляет Math.max(34, vh / 22.0) (синхронизировано с dub-captions / lib.rs)
   const explicitSize = ss.size_px && ss.size_px > 0 ? ss.size_px : null;
   const baseFs = explicitSize ? Math.max(16, Math.min(explicitSize, Math.round(vh / 5))) : Math.max(34, Math.round(vh / 22.0));
   const fontMultiplier = FONT_SCALE[effectiveFont] || 1.0;
@@ -394,20 +515,22 @@ export default function PreviewCanvas({
   const padX = Math.max(6, Math.round(subFontSize * 0.55));
   const padY = Math.max(2, Math.round(subFontSize * 0.30));
 
-  // Раскладка на страницы субтитров (Netflix: до 42 симв/строка, до 2 строк)
-  const activePages = activeSegText && activeRawSeg
-    ? planPages(getWordsWithTimings(activeRawSeg, activeSegText), activeRawSeg.start, activeRawSeg.end)
-    : [];
+  const activePages = useMemo(() => {
+    if (!activeSegText || !activeRawSeg) return [];
+    return planPages(getWordsWithTimings(activeRawSeg, activeSegText), activeRawSeg.start, activeRawSeg.end);
+  }, [activeRawSeg, activeSegText]);
   const activePage = activePages.find((p, i) => scrub >= p.start && (scrub < p.end || i === activePages.length - 1)) || activePages[0];
 
   const lineCount = activePage ? activePage.lineCount : 1;
   const autoBlurH = Math.max(subFontSize * 1.85, lineCount * subFontSize * 1.35 + 12 * sy);
 
   const shouldRenderAutoSubBlur = project.render.blur && isOriginalPreset && !!activeSegText;
-  const blurAlpha = (project.render as any).blur_alpha ?? (project.render.extra?.blur_alpha as number) ?? 0.55;
+  const blurAlpha =
+    (project.render as { blur_alpha?: number }).blur_alpha ??
+    (project.render.extra?.blur_alpha as number | undefined) ??
+    0.55;
   const blurSigma = project.render.blur_sigma || 60;
 
-  // Чистая обводка под буквой (paint-order: stroke fill) — в точности как векторная обводка в libass
   const outlineWidth = (() => {
     const isFreshOrNone = plateType === "none" || plateType === "soft";
     if (isFreshOrNone) return Math.max(1.6, subFontSize * 0.08);
@@ -444,227 +567,252 @@ export default function PreviewCanvas({
   })();
 
   return (
-    <div ref={wrap} className="fs-canvas-wrap relative w-full h-full min-h-0 overflow-hidden grid place-items-center bg-black/40 rounded-xl">
-      <div className="relative overflow-hidden rounded-lg" style={{ width: disp.w, height: disp.h }}>
-        <>
-          <video ref={videoRef} playsInline muted={audioMuted} preload="auto" className="absolute inset-0 w-full h-full rounded-lg object-contain bg-black" />
-          {!mediaReady && (
-            <div className="absolute inset-0 z-30 grid place-items-center bg-black/80 pointer-events-none">
-              <span className="text-xs text-white/70">{mediaError ? "Видео не загрузилось" : "Загрузка видео…"}</span>
-            </div>
-          )}
-          {mediaError && (
-            <button type="button" className="absolute z-40 bottom-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded bg-white/10 text-xs text-white" onClick={retry}>Повторить</button>
-          )}
-          {!rendered && disp.w > 0 && (
-              <div className="absolute inset-0 pointer-events-none overflow-hidden z-10">
-                {shouldRenderAutoSubBlur && (
-                  <div
-                    style={{
-                      position: "absolute",
-                      left: `${disp.w * 0.05}px`,
-                      top: `${Math.max(0, subY * sy - autoBlurH * 0.5)}px`,
-                      width: `${disp.w * 0.9}px`,
-                      height: `${autoBlurH}px`,
-                      backdropFilter: `blur(${Math.max(4, blurSigma * 0.35 * sy)}px) brightness(${Math.max(0.2, 1.0 - blurAlpha * 0.45)})`,
-                      backgroundColor: `rgba(0, 0, 0, ${blurAlpha})`,
-                      borderRadius: `${8 * sy}px`,
-                      boxShadow: blurAlpha > 0.1 ? `0 4px 20px rgba(0,0,0,${blurAlpha * 0.8})` : undefined,
-                    }}
-                  />
-                )}
-                {activeBlurs.map((b, i) => {
-                  const bx0 = Math.max(0, b.x - 2);
-                  const by0 = Math.max(0, b.y - 2);
-                  const bw = Math.min(vw - bx0, b.w + 4);
-                  const bh = Math.min(vh - by0, b.h + 4);
-                  return (
-                    <div key={`live-blur-${i}`} style={{ position: "absolute", left: `${bx0 * sx}px`, top: `${by0 * sy}px`, width: `${bw * sx}px`, height: `${bh * sy}px`, backgroundColor: b.fill || "rgba(0,0,0,0.40)", backdropFilter: b.fill ? undefined : `blur(${Math.max(8, blurSigma * 0.35 * sy)}px)`, borderRadius: `${3 * sx}px` }} />
-                  );
-                })}
-                {activeTitles.map((ti, i) => {
-                  const [bx, by, bw, bh] = (ti.bbox || [0, 0, vw, 60]) as number[];
-                  const tiFnt = ti.font || effectiveFont;
-                  const tiScale = FONT_SCALE[tiFnt] || 1.0;
-                  const tSize = (ti.size_px || Math.round(vh / 18)) * tiScale * sy;
-                  return (
-                    <div key={`live-title-${i}`} style={{ position: "absolute", left: `${bx * sx}px`, top: `${by * sy}px`, width: `${bw * sx}px`, height: `${bh * sy}px`, display: "flex", alignItems: "center", justifyContent: ti.align === "left" ? "flex-start" : ti.align === "right" ? "flex-end" : "center", textAlign: (ti.align || "center") as React.CSSProperties["textAlign"], fontSize: `${tSize}px`, fontFamily: `"${tiFnt}", "Montserrat", sans-serif`, fontWeight: ti.bold ? "bold" : "normal", fontStyle: ti.italic ? "italic" : "normal", textTransform: ti.uppercase ? "uppercase" : "none", color: ti.color || "#FFFFFF", textShadow: ti.outline ? `0 0 ${Math.max(1, (ti.outline_w || 2) * sy)}px ${ti.outline}` : undefined, lineHeight: 1.15, padding: `0 ${4 * sx}px` }}>
-                      {ti.tgt || ti.text}
-                    </div>
-                  );
-                })}
-                {activePage && activePage.words.length > 0 && (() => {
-                  const revealType = preset?.reveal || "whole";
-                  const accentColor = preset?.accent || (
-                    revealType === "highlight" ? "#FFD400" :
-                    revealType === "pop" ? "#FFE000" :
-                    revealType === "karaoke" ? "#28E0A8" :
-                    revealType === "word" ? "#00E5FF" :
-                    "#FFD400"
-                  );
-                  return (
-                    <div style={{ position: "absolute", left: 0, top: `${subY * sy}px`, transform: "translateY(-50%)", width: `${disp.w}px`, display: "flex", justifyContent: "center", alignItems: "center", textAlign: (ss.align || "center") as React.CSSProperties["textAlign"], fontSize: `${subFontSize}px`, fontFamily: `"${effectiveFont}", "Montserrat", sans-serif`, fontWeight: effectiveBold ? 800 : 700, fontStyle: ss.italic ? "italic" : "normal", textTransform: effectiveUppercase ? "uppercase" : "none", color: effectiveColor, letterSpacing: "-0.015em", lineHeight: 1.15, padding: `0 ${16 * sx}px` }}>
-                      <span style={{ backgroundColor: hasPlate ? plateColor : undefined, padding: hasPlate ? `${padY}px ${padX}px` : undefined, borderRadius: hasPlate ? plateBorderRadius : undefined, boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone", display: "inline-flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", maxWidth: "92%", backdropFilter: hasPlate && plateType === "soft" ? "blur(8px)" : undefined, boxShadow: hasPlate && plateType === "glow" && (preset?.accent || effectiveColor) ? `0 0 15px ${preset?.accent || effectiveColor}, 0 0 30px ${preset?.accent || effectiveColor}` : hasPlate && plateColor !== "transparent" ? "0 2px 10px rgba(0,0,0,0.35)" : undefined }}>
-                        {activePage.words.map((w, idx) => {
-                          const nextW = idx < activePage.words.length - 1 ? activePage.words[idx + 1] : null;
-                          const isCurrent = scrub >= w.start && (
-                            nextW != null ? scrub < nextW.start : scrub <= activePage.end
-                          );
-                          const isPast = scrub >= (nextW != null ? nextW.start : activePage.end);
-                          const isFuture = scrub < w.start;
-                          let wordColor = effectiveColor;
-                          let wordTransform = "none";
-                          let wordOpacity = 1;
-                          let wordTextShadow = textShadowCSS;
-                          if (revealType === "highlight") {
-                            if (isCurrent) { wordColor = accentColor; wordTransform = "scale(1.08)"; wordTextShadow = `0 0 14px ${accentColor}, ${textShadowCSS || ""}`; }
-                          } else if (revealType === "pop") {
-                            if (isCurrent) { wordColor = accentColor; wordTransform = "scale(1.10)"; }
-                          } else if (revealType === "karaoke") {
-                            if (isCurrent || isPast) wordColor = accentColor; else wordOpacity = 0.6;
-                          } else if (revealType === "word") {
-                            if (isFuture) wordOpacity = 0; else if (isCurrent) wordColor = accentColor;
-                          }
-                          return (
-                            <span key={idx} style={{ display: "inline-block", color: wordColor, transform: wordTransform, opacity: wordOpacity, ...strokeCSS, textShadow: wordTextShadow, transition: "transform 0.08s ease-out, color 0.08s ease-out, opacity 0.08s ease-out", marginRight: idx < activePage.words.length - 1 ? "0.24em" : 0 }}>
-                              {w.word}
-                            </span>
-                          );
-                        })}
-                      </span>
-                    </div>
-                  );
-                })()}
-              </div>
-            )}
-            {!playing && disp.w > 0 && (
-              <Stage
-                width={disp.w}
-                height={disp.h}
-                className="absolute inset-0 z-20"
-                onMouseDown={(e) => {
-                  if (e.target === e.target.getStage()) {
-                    setSel(null);
-                    setSelT(null);
-                  }
-                }}
-              >
-                <Layer>
-                  {/* Полоса субтитров (перетаскивание по высоте) */}
-                  {lane === "subs" && (
-                    <Rect
-                      x={0}
-                      y={subY * sy - 14}
-                      width={disp.w}
-                      height={28}
-                      fill="rgba(198,242,78,0.05)"
-                      stroke="rgba(198,242,78,0.32)"
-                      dash={[6, 4]}
-                      draggable
-                      dragBoundFunc={(p) => ({ x: 0, y: p.y })}
-                      onDragEnd={(e) => {
-                        if (!sy) return;
-                        patch({ op: "subpos", sub_y: Math.round((e.target.y() + 14) / sy) });
-                      }}
-                    />
-                  )}
-
-                  {/* Центральный гайд выравнивания */}
-                  {guide != null && (
-                    <Line points={[guide, 0, guide, disp.h]} stroke="#c6f24e" strokeWidth={1} dash={[4, 4]} />
-                  )}
-
-                  {/* Редактирование зон блюра */}
-                  {lane === "blur" &&
-                    blurs.map((b, i) => {
-                      if (b.hidden) return null;
-                      const inRange = scrub >= b.t0 && scrub <= b.t1;
-                      const active = sel === i;
-                      return (
-                        <Rect
-                          key={`blur-${i}`}
-                          ref={(n) => { if (n) boxRefs.current[i] = n; }}
-                          x={b.x * sx}
-                          y={b.y * sy}
-                          width={b.w * sx}
-                          height={b.h * sy}
-                          fill={b.fill || (active ? "rgba(198,242,78,0.18)" : "rgba(255,255,255,0.12)")}
-                          stroke={active ? "#c6f24e" : inRange ? "rgba(255,255,255,0.7)" : "rgba(255,255,255,0.25)"}
-                          strokeWidth={active ? 2 : 1}
-                          dash={inRange ? undefined : [4, 4]}
-                          draggable={active}
-                          onClick={() => setSel(i)}
-                          onTap={() => setSel(i)}
-                          onDragMove={(e) => centerGuide(e.target.x(), e.target.width() * e.target.scaleX())}
-                          onDragEnd={(e) => {
-                            setGuide(null);
-                            const r = readRect(e.target);
-                            if (r) patch({ op: "blur_update", index: i, ...r });
-                          }}
-                          onTransformEnd={(e) => {
-                            const r = readRect(e.target);
-                            if (r) patch({ op: "blur_update", index: i, ...r });
-                          }}
-                        />
-                      );
-                    })}
-
-                  {/* Редактирование титров */}
-                  {lane === "titles" &&
-                    titles.map((ti, i) => {
-                      const inRange = scrub >= ti.start && scrub <= ti.end;
-                      const active = selT === i;
-                      const [bx, by, bw, bh] = (ti.bbox || [0, 0, vw, 60]) as number[];
-                      return (
-                        <Rect
-                          key={`title-${i}`}
-                          ref={(n) => { if (n) titleRefs.current[i] = n; }}
-                          x={bx * sx}
-                          y={by * sy}
-                          width={bw * sx}
-                          height={bh * sy}
-                          fill={active ? "rgba(198,242,78,0.15)" : inRange ? "rgba(255,255,255,0.08)" : "rgba(255,255,255,0.03)"}
-                          stroke={active ? "#c6f24e" : inRange ? "rgba(255,255,255,0.7)" : "rgba(255,255,255,0.25)"}
-                          strokeWidth={active ? 2 : 1}
-                          dash={inRange ? undefined : [4, 4]}
-                          draggable={active}
-                          onClick={() => setSelT(i)}
-                          onTap={() => setSelT(i)}
-                          onDragMove={(e) => centerGuide(e.target.x(), e.target.width() * e.target.scaleX())}
-                          onDragEnd={(e) => {
-                            setGuide(null);
-                            const r = readRect(e.target);
-                            if (r) patch({ op: "title_update", index: i, bbox: [r.x, r.y, r.w, r.h] });
-                          }}
-                          onTransformEnd={(e) => {
-                            const r = readRect(e.target);
-                            if (r) patch({ op: "title_update", index: i, bbox: [r.x, r.y, r.w, r.h] });
-                          }}
-                        />
-                      );
-                    })}
-
-                  {/* Маркеры трансформации (ресайз и масштабирование масок блюра и титров) */}
-                  <Transformer
-                    ref={trRef}
-                    rotateEnabled={false}
-                    borderStroke="#c6f24e"
-                    anchorStroke="#c6f24e"
-                    anchorFill="#101014"
-                    anchorSize={8}
-                    borderDash={[3, 3]}
-                    boundBoxFunc={(_, b) => ({ ...b, width: Math.max(20, b.width), height: Math.max(12, b.height) })}
-                  />
-                </Layer>
-              </Stage>
-            )}
-          </>
-        {busy && (
-          <div className="absolute top-2 right-2 text-[11px] text-[var(--color-accent-2)] bg-black/60 px-2 py-0.5 rounded">
-            updating…
+    <div className="absolute inset-0 pointer-events-none overflow-hidden z-10">
+      {shouldRenderAutoSubBlur && (
+        <div
+          style={{
+            position: "absolute",
+            left: `${disp.w * 0.05}px`,
+            top: `${Math.max(0, subY * sy - autoBlurH * 0.5)}px`,
+            width: `${disp.w * 0.9}px`,
+            height: `${autoBlurH}px`,
+            backdropFilter: `blur(${Math.max(4, blurSigma * 0.35 * sy)}px) brightness(${Math.max(0.2, 1.0 - blurAlpha * 0.45)})`,
+            backgroundColor: `rgba(0, 0, 0, ${blurAlpha})`,
+            borderRadius: `${8 * sy}px`,
+            boxShadow: blurAlpha > 0.1 ? `0 4px 20px rgba(0,0,0,${blurAlpha * 0.8})` : undefined,
+          }}
+        />
+      )}
+      {activeBlurs.map((b, i) => {
+        const bx0 = Math.max(0, b.x - 2);
+        const by0 = Math.max(0, b.y - 2);
+        const bw = Math.min(vw - bx0, b.w + 4);
+        const bh = Math.min(vh - by0, b.h + 4);
+        return (
+          <div key={`live-blur-${i}`} style={{ position: "absolute", left: `${bx0 * sx}px`, top: `${by0 * sy}px`, width: `${bw * sx}px`, height: `${bh * sy}px`, backgroundColor: b.fill || "rgba(0,0,0,0.40)", backdropFilter: b.fill ? undefined : `blur(${Math.max(8, blurSigma * 0.35 * sy)}px)`, borderRadius: `${3 * sx}px` }} />
+        );
+      })}
+      {activeTitles.map((ti, i) => {
+        const [bx, by, bw, bh] = (ti.bbox || [0, 0, vw, 60]) as number[];
+        const tiFnt = ti.font || effectiveFont;
+        const tiScale = FONT_SCALE[tiFnt] || 1.0;
+        const tSize = (ti.size_px || Math.round(vh / 18)) * tiScale * sy;
+        return (
+          <div key={`live-title-${i}`} style={{ position: "absolute", left: `${bx * sx}px`, top: `${by * sy}px`, width: `${bw * sx}px`, height: `${bh * sy}px`, display: "flex", alignItems: "center", justifyContent: ti.align === "left" ? "flex-start" : ti.align === "right" ? "flex-end" : "center", textAlign: (ti.align || "center") as React.CSSProperties["textAlign"], fontSize: `${tSize}px`, fontFamily: `"${tiFnt}", "Montserrat", sans-serif`, fontWeight: ti.bold ? "bold" : "normal", fontStyle: ti.italic ? "italic" : "normal", textTransform: ti.uppercase ? "uppercase" : "none", color: ti.color || "#FFFFFF", textShadow: ti.outline ? `0 0 ${Math.max(1, (ti.outline_w || 2) * sy)}px ${ti.outline}` : undefined, lineHeight: 1.15, padding: `0 ${4 * sx}px` }}>
+            {ti.tgt || ti.text}
           </div>
-        )}
-      </div>
+        );
+      })}
+      {activePage && activePage.words.length > 0 && (() => {
+        const revealType = preset?.reveal || "whole";
+        const accentColor = preset?.accent || (
+          revealType === "highlight" ? "#FFD400" :
+          revealType === "pop" ? "#FFE000" :
+          revealType === "karaoke" ? "#28E0A8" :
+          revealType === "word" ? "#00E5FF" :
+          "#FFD400"
+        );
+        return (
+          <div style={{ position: "absolute", left: 0, top: `${subY * sy}px`, transform: "translateY(-50%)", width: `${disp.w}px`, display: "flex", justifyContent: "center", alignItems: "center", textAlign: (ss.align || "center") as React.CSSProperties["textAlign"], fontSize: `${subFontSize}px`, fontFamily: `"${effectiveFont}", "Montserrat", sans-serif`, fontWeight: effectiveBold ? 800 : 700, fontStyle: ss.italic ? "italic" : "normal", textTransform: effectiveUppercase ? "uppercase" : "none", color: effectiveColor, letterSpacing: "-0.015em", lineHeight: 1.15, padding: `0 ${16 * sx}px` }}>
+            <span style={{ backgroundColor: hasPlate ? plateColor : undefined, padding: hasPlate ? `${padY}px ${padX}px` : undefined, borderRadius: hasPlate ? plateBorderRadius : undefined, boxDecorationBreak: "clone", WebkitBoxDecorationBreak: "clone", display: "inline-flex", flexWrap: "wrap", justifyContent: "center", alignItems: "center", maxWidth: "92%", backdropFilter: hasPlate && plateType === "soft" ? "blur(8px)" : undefined, boxShadow: hasPlate && plateType === "glow" && (preset?.accent || effectiveColor) ? `0 0 15px ${preset?.accent || effectiveColor}, 0 0 30px ${preset?.accent || effectiveColor}` : hasPlate && plateColor !== "transparent" ? "0 2px 10px rgba(0,0,0,0.35)" : undefined }}>
+              {activePage.words.map((w, idx) => {
+                const nextW = idx < activePage.words.length - 1 ? activePage.words[idx + 1] : null;
+                const isCurrent = scrub >= w.start && (
+                  nextW != null ? scrub < nextW.start : scrub <= activePage.end
+                );
+                const isPast = scrub >= (nextW != null ? nextW.start : activePage.end);
+                const isFuture = scrub < w.start;
+                let wordColor = effectiveColor;
+                let wordTransform = "none";
+                let wordOpacity = 1;
+                let wordTextShadow = textShadowCSS;
+                if (revealType === "highlight") {
+                  if (isCurrent) { wordColor = accentColor; wordTransform = "scale(1.08)"; wordTextShadow = `0 0 14px ${accentColor}, ${textShadowCSS || ""}`; }
+                } else if (revealType === "pop") {
+                  if (isCurrent) { wordColor = accentColor; wordTransform = "scale(1.10)"; }
+                } else if (revealType === "karaoke") {
+                  if (isCurrent || isPast) wordColor = accentColor; else wordOpacity = 0.6;
+                } else if (revealType === "word") {
+                  if (isFuture) wordOpacity = 0; else if (isCurrent) wordColor = accentColor;
+                }
+                return (
+                  <span key={idx} style={{ display: "inline-block", color: wordColor, transform: wordTransform, opacity: wordOpacity, ...strokeCSS, textShadow: wordTextShadow, transition: "transform 0.08s ease-out, color 0.08s ease-out, opacity 0.08s ease-out", marginRight: idx < activePage.words.length - 1 ? "0.24em" : 0 }}>
+                    {w.word}
+                  </span>
+                );
+              })}
+            </span>
+          </div>
+        );
+      })()}
     </div>
   );
-}
+});
+
+const PreviewKonvaStage = memo(function PreviewKonvaStage({
+  disp,
+  vw,
+  sx,
+  sy,
+  subY,
+  lane,
+  playing,
+  scrubProp,
+  blurs,
+  titles,
+  sel,
+  setSel,
+  selT,
+  setSelT,
+  guide,
+  setGuide,
+  centerGuide,
+  readRect,
+  patch,
+  trRef,
+  boxRefs,
+  titleRefs,
+}: {
+  disp: { w: number; h: number };
+  vw: number;
+  vh: number;
+  sx: number;
+  sy: number;
+  subY: number;
+  lane: Lane;
+  playing: boolean;
+  scrubProp?: number;
+  blurs: Project["captions"]["blur_boxes"];
+  titles: Project["captions"]["titles"];
+  sel: number | null;
+  setSel: (i: number | null) => void;
+  selT: number | null;
+  setSelT: (i: number | null) => void;
+  guide: number | null;
+  setGuide: (v: number | null) => void;
+  centerGuide: (nx: number, wPx: number) => void;
+  readRect: (n: Konva.Node) => { x: number; y: number; w: number; h: number } | null;
+  patch: (edit: Record<string, unknown>) => Promise<void>;
+  trRef: React.RefObject<Konva.Transformer | null>;
+  boxRefs: React.MutableRefObject<Record<number, Konva.Rect>>;
+  titleRefs: React.MutableRefObject<Record<number, Konva.Rect>>;
+}) {
+  const storeScrub = usePlaybackStore((s) => (playing || lane === "subs" ? 0 : s.scrub));
+  const scrub = scrubProp ?? storeScrub;
+
+  return (
+    <Stage
+      width={disp.w}
+      height={disp.h}
+      onMouseDown={(e) => {
+        if (e.target === e.target.getStage()) {
+          setSel(null);
+          setSelT(null);
+        }
+      }}
+    >
+      <Layer>
+        {lane === "subs" && (
+          <Rect
+            x={0}
+            y={subY * sy - 14}
+            width={disp.w}
+            height={28}
+            fill="rgba(198,242,78,0.05)"
+            stroke="rgba(198,242,78,0.32)"
+            dash={[6, 4]}
+            draggable
+            dragBoundFunc={(p) => ({ x: 0, y: p.y })}
+            onDragEnd={(e) => {
+              if (!sy) return;
+              patch({ op: "subpos", sub_y: Math.round((e.target.y() + 14) / sy) });
+            }}
+          />
+        )}
+
+        {guide != null && (
+          <Line points={[guide, 0, guide, disp.h]} stroke="#c6f24e" strokeWidth={1} dash={[4, 4]} />
+        )}
+
+        {lane === "blur" &&
+          blurs.map((b, i) => {
+            if (b.hidden) return null;
+            const inRange = scrub >= b.t0 && scrub <= b.t1;
+            const active = sel === i;
+            return (
+              <Rect
+                key={`blur-${i}`}
+                ref={(n) => { if (n) boxRefs.current[i] = n; }}
+                x={b.x * sx}
+                y={b.y * sy}
+                width={b.w * sx}
+                height={b.h * sy}
+                fill={b.fill || (active ? "rgba(198,242,78,0.18)" : "rgba(255,255,255,0.12)")}
+                stroke={active ? "#c6f24e" : inRange ? "rgba(255,255,255,0.7)" : "rgba(255,255,255,0.25)"}
+                strokeWidth={active ? 2 : 1}
+                dash={inRange ? undefined : [4, 4]}
+                draggable={active}
+                onClick={() => setSel(i)}
+                onTap={() => setSel(i)}
+                onDragMove={(e) => centerGuide(e.target.x(), e.target.width() * e.target.scaleX())}
+                onDragEnd={(e) => {
+                  setGuide(null);
+                  const r = readRect(e.target);
+                  if (r) patch({ op: "blur_update", index: i, ...r });
+                }}
+                onTransformEnd={(e) => {
+                  const r = readRect(e.target);
+                  if (r) patch({ op: "blur_update", index: i, ...r });
+                }}
+              />
+            );
+          })}
+
+        {lane === "titles" &&
+          titles.map((ti, i) => {
+            const inRange = scrub >= ti.start && scrub <= ti.end;
+            const active = selT === i;
+            const [bx, by, bw, bh] = (ti.bbox || [0, 0, vw, 60]) as number[];
+            return (
+              <Rect
+                key={`title-${i}`}
+                ref={(n) => { if (n) titleRefs.current[i] = n; }}
+                x={bx * sx}
+                y={by * sy}
+                width={bw * sx}
+                height={bh * sy}
+                fill={active ? "rgba(198,242,78,0.15)" : inRange ? "rgba(255,255,255,0.08)" : "rgba(255,255,255,0.03)"}
+                stroke={active ? "#c6f24e" : inRange ? "rgba(255,255,255,0.7)" : "rgba(255,255,255,0.25)"}
+                strokeWidth={active ? 2 : 1}
+                dash={inRange ? undefined : [4, 4]}
+                draggable={active}
+                onClick={() => setSelT(i)}
+                onTap={() => setSelT(i)}
+                onDragMove={(e) => centerGuide(e.target.x(), e.target.width() * e.target.scaleX())}
+                onDragEnd={(e) => {
+                  setGuide(null);
+                  const r = readRect(e.target);
+                  if (r) patch({ op: "title_update", index: i, bbox: [r.x, r.y, r.w, r.h] });
+                }}
+                onTransformEnd={(e) => {
+                  const r = readRect(e.target);
+                  if (r) patch({ op: "title_update", index: i, bbox: [r.x, r.y, r.w, r.h] });
+                }}
+              />
+            );
+          })}
+
+        <Transformer
+          ref={trRef}
+          rotateEnabled={false}
+          borderStroke="#c6f24e"
+          anchorStroke="#c6f24e"
+          anchorFill="#101014"
+          anchorSize={8}
+          borderDash={[3, 3]}
+          boundBoxFunc={(_, b) => ({ ...b, width: Math.max(20, b.width), height: Math.max(12, b.height) })}
+        />
+      </Layer>
+    </Stage>
+  );
+});

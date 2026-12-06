@@ -6,6 +6,8 @@ import {
   mergeIntervals,
   computeFallbackPeaks,
   computeVisibleTileRange,
+  findActiveSegmentIndex,
+  computeVisibleTimeTicks,
 } from "../src/lib/timelineUtils.ts";
 
 describe("Waveform and Timeline Unit Tests", () => {
@@ -470,6 +472,47 @@ describe("Waveform and Timeline Unit Tests", () => {
 
       onVideoTimeUpdate(5.0);
       assert.equal(play, false);
+    });
+  });
+
+  describe("findActiveSegmentIndex & computeVisibleTimeTicks", () => {
+    it("finds active segment with O(1) hint and binary search on 2500 segments", () => {
+      const segs = Array.from({ length: 2500 }, (_, i) => ({
+        id: `s${i}`,
+        start: i * 2,
+        end: i * 2 + 1.5,
+      }));
+      assert.equal(findActiveSegmentIndex(segs, 0.5, 0), 0);
+      assert.equal(findActiveSegmentIndex(segs, 2.5, 0), 1);
+      assert.equal(findActiveSegmentIndex(segs, 1.7, 0), -1); // gap between segments
+      assert.equal(findActiveSegmentIndex(segs, 4998.8, 10), 2499);
+      assert.equal(findActiveSegmentIndex(segs, 4999.5, 2499), -1);
+      assert.equal(findActiveSegmentIndex([], 1.0, 0), -1);
+    });
+
+    it("handles overlapping and unsorted segments safely", () => {
+      const overlapping = [
+        { id: "a", start: 0, end: 10 },
+        { id: "b", start: 4, end: 6 },
+        { id: "c", start: 7, end: 9 },
+      ];
+      assert.equal(findActiveSegmentIndex(overlapping, 5, 0), 0);
+      assert.equal(findActiveSegmentIndex(overlapping, 8, 2), 2);
+
+      const unsorted = [
+        { id: "late", start: 20, end: 25 },
+        { id: "early", start: 1, end: 3 },
+      ];
+      assert.equal(findActiveSegmentIndex(unsorted, 2, 0), 1);
+      assert.equal(findActiveSegmentIndex(unsorted, 22, 1), 0);
+    });
+
+    it("computes only visible ruler ticks within viewport + overscan", () => {
+      // 2-hour video (7200s) scrolled to ~3600s at 60px/s
+      const ticks = computeVisibleTimeTicks(3600 * 60, 1200, 60, 7200, 5, 300);
+      assert.ok(ticks.length > 0 && ticks.length < 15);
+      assert.equal(ticks[0], 3595);
+      assert.equal(ticks[ticks.length - 1], 3625);
     });
   });
 });

@@ -129,8 +129,21 @@ export const useStore = create<State>((set, get) => ({
     // no-op if the snapshot matches the current head: callers may re-snapshot the same
     // baseline (e.g. a second keystroke in the same edit burst), and an unconditional
     // future:[] there would silently kill the redo stack.
+    // Compare by reference/top-level slices in O(1) instead of JSON.stringify over 1000+ segments.
     const head = s.past[s.past.length - 1];
-    if (head && JSON.stringify(head) === JSON.stringify(p)) return {};
+    if (
+      head &&
+      (head === p ||
+        (head.segments === p.segments &&
+          head.captions === p.captions &&
+          head.audio === p.audio &&
+          head.render === p.render &&
+          head.subs === p.subs &&
+          head.mode === p.mode &&
+          head.tgt_lang === p.tgt_lang))
+    ) {
+      return {};
+    }
     return { past: [...s.past, p].slice(-25), future: [] };
   }),
   resetHistory: () => set({ past: [], future: [] }),
