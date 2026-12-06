@@ -10,6 +10,12 @@ use crate::wavio;
 
 /// Порог косинусного сходства WeSpeaker по умолчанию для кросс-язычного клонирования.
 const DEFAULT_VOICE_COS_THRESHOLD: f32 = 0.30;
+/// Ширина пограничной зоны cos: при совпадении высоты F0 снижаем порог на эту величину.
+const TIMBRE_BAND_WIDTH: f32 = 0.04;
+/// Максимальное относительное отклонение F0 для допуска в пограничной зоне при одном уверенном поле (~±2.5 полутона).
+const F0_BAND_MAX_REL_DIFF: f64 = 0.16;
+/// Более строгий относительный допуск F0, когда хотя бы один сигнал попал в серую зону (150..=170 Гц).
+const F0_BAND_GRAY_MAX_REL_DIFF: f64 = 0.10;
 /// Нижняя и верхняя границы «серой зоны» F0 (Гц), внутри которой пол не считается уверенным.
 const CONFIDENT_MALE_MAX_HZ: f64 = 150.0;
 const CONFIDENT_FEMALE_MIN_HZ: f64 = 170.0;
@@ -82,6 +88,22 @@ fn sig_from_samples(samples: &[f32], sr: u32, embedder: &mut Option<VoiceEmbedde
     }
 }
 
+/// Проверка, достаточно ли близки F0 рефа и синтеза для допуска в пограничной зоне косинуса.
+fn is_f0_close(ref_sig: &VoiceRefSig, synth_sig: &VoiceRefSig) -> bool {
+    let (Some(rf0), Some(sf0)) = (ref_sig.f0, synth_sig.f0) else {
+        return false;
+    };
+    if rf0 <= 0.0 || sf0 <= 0.0 {
+        return false;
+    }
+    let rel_diff = (sf0 - rf0).abs() / rf0;
+    match (ref_sig.gender, synth_sig.gender) {
+        (Some(rg), Some(sg)) if rg != sg => false,
+        (Some(_), Some(_)) => rel_diff <= F0_BAND_MAX_REL_DIFF,
+        _ => rel_diff <= F0_BAND_GRAY_MAX_REL_DIFF,
+    }
+}
+
 /// Чистая проверка совпадения двух сигнатур (обёртка для детерминированных юнит-тестов).
 /// Если `cos_threshold <= 0.0`, проверяется только смена пола по F0 (`TimbreDrift` отключён).
 #[cfg(test)]
@@ -91,16 +113,23 @@ pub fn eval_signatures(
     synth_dur_s: f64,
     cos_threshold: f32,
 ) -> VoiceEval {
-    eval_signatures_split(ref_sig, ref_sig, synth_sig, synth_dur_s, cos_threshold)
+    let cos_lo = if cos_threshold > 0.0 {
+        (cos_threshold - TIMBRE_BAND_WIDTH).max(0.15)
+    } else {
+        0.0
+    };
+    eval_signatures_split(ref_sig, ref_sig, synth_sig, synth_dur_s, cos_threshold, cos_lo)
 }
 
 /// Проверка дубля с разделением эталона пола (`gender_sig`, исходный реф) и эталона тембра (`timbre_sig`, активный/альт-реф).
+/// В пограничной зоне `[cos_lo, cos_hi)` дубль допускается, если высота тона `F0` осталась близкой (`is_f0_close`).
 pub fn eval_signatures_split(
     gender_sig: &VoiceRefSig,
     timbre_sig: &VoiceRefSig,
     synth_sig: &VoiceRefSig,
     synth_dur_s: f64,
-    cos_threshold: f32,
+    cos_hi: f32,
+    cos_lo: f32,
 ) -> VoiceEval {
     let cos = match (&timbre_sig.embedding, &synth_sig.embedding) {
         (Some(a), Some(b)) => Some(wavio::cosine_similarity(a, b)),
@@ -123,12 +152,18 @@ pub fn eval_signatures_split(
         }
     }
 
-    if mismatch.is_none() && cos_threshold > 0.0 && synth_dur_s >= MIN_EMBED_EVAL_SECS {
+    if mismatch.is_none() && cos_hi > 0.0 && synth_dur_s >= MIN_EMBED_EVAL_SECS {
         if let Some(c) = cos {
-            if c < cos_threshold {
+            let lo = cos_lo.clamp(0.0, cos_hi);
+            let effective_thr = if is_f0_close(active_gender_sig, synth_sig) {
+                lo
+            } else {
+                cos_hi
+            };
+            if c < effective_thr {
                 mismatch = Some(VoiceMismatch::TimbreDrift {
                     cos: c,
-                    threshold: cos_threshold,
+                    threshold: effective_thr,
                 });
             }
         }
@@ -142,11 +177,12 @@ pub fn eval_signatures_split(
     }
 }
 
-/// Единый числовой скор дубля (чем выше — тем ближе к эталонному голосу; смена пола резко штрафуется).
+/// Единый числовой скор дубля (принятые дубли без mismatch всегда выше дрейфа; смена пола резко штрафуется).
 pub fn voice_rank_score(eval: &VoiceEval) -> f32 {
     match eval.mismatch {
         Some(VoiceMismatch::GenderFlip { .. }) => -10.0 + eval.cos.unwrap_or(0.0),
-        _ => eval.cos.unwrap_or(0.5),
+        Some(VoiceMismatch::TimbreDrift { .. }) => eval.cos.unwrap_or(0.0),
+        None => 1.0 + eval.cos.unwrap_or(0.5),
     }
 }
 
@@ -155,6 +191,7 @@ pub struct VoiceQc {
     embedder: Option<VoiceEmbedder>,
     ref_cache: HashMap<PathBuf, VoiceRefSig>,
     cos_threshold: f32,
+    cos_min_threshold: f32,
     check_timbre: bool,
 }
 
@@ -173,10 +210,16 @@ impl VoiceQc {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .map(|v| v.clamp(0.15, 0.85))
             .unwrap_or(DEFAULT_VOICE_COS_THRESHOLD);
+        let cos_min_threshold = std::env::var("DUB_TTS_VOICE_COS_MIN")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|v| v.clamp(0.15, cos_threshold))
+            .unwrap_or_else(|| (cos_threshold - TIMBRE_BAND_WIDTH).max(0.15));
         Self {
             embedder,
             ref_cache: HashMap::new(),
             cos_threshold,
+            cos_min_threshold,
             check_timbre: true,
         }
     }
@@ -228,8 +271,12 @@ impl VoiceQc {
         };
         let dur_s = synth_samples.len() as f64 / synth_sr as f64;
         let synth_sig = sig_from_samples(synth_samples, synth_sr, &mut self.embedder);
-        let thr = if self.check_timbre { self.cos_threshold } else { 0.0 };
-        eval_signatures_split(&primary_sig, &active_sig, &synth_sig, dur_s, thr)
+        let (hi, lo) = if self.check_timbre {
+            (self.cos_threshold, self.cos_min_threshold)
+        } else {
+            (0.0, 0.0)
+        };
+        eval_signatures_split(&primary_sig, &active_sig, &synth_sig, dur_s, hi, lo)
     }
 }
 
@@ -460,7 +507,95 @@ mod tests {
         };
         let ev_ok = eval_signatures(&male_ref, &ok_synth, 1.2, 0.30);
         assert!(ev_ok.mismatch.is_none());
-        assert!(voice_rank_score(&ev_ok) > 0.7);
+        assert!(voice_rank_score(&ev_ok) > 1.7);
+    }
+
+    #[test]
+    fn test_eval_signatures_cos_f0_band() {
+        let male_ref = VoiceRefSig {
+            f0: Some(110.0),
+            gender: Some(Gender::Male),
+            embedding: Some(vec![1.0, 0.0, 0.0]),
+        };
+        let emb_027 = Some(vec![0.27, 0.96286, 0.0]);
+        let emb_021 = Some(vec![0.21, 0.9777, 0.0]);
+        let emb_032 = Some(vec![0.32, 0.9474, 0.0]);
+
+        // 1) cos=0.27 при совпавшем F0 (110 -> 107 Гц, diff=2.7% <= 16%) -> пропускается
+        let close_synth = VoiceRefSig {
+            f0: Some(107.0),
+            gender: Some(Gender::Male),
+            embedding: emb_027.clone(),
+        };
+        let ev_pass = eval_signatures_split(&male_ref, &male_ref, &close_synth, 1.5, 0.30, 0.26);
+        assert!(ev_pass.mismatch.is_none());
+
+        // 2) cos=0.21 даже при близком F0 ниже нижней границы 0.26 -> брак с порогом 0.26
+        let low_cos_synth = VoiceRefSig {
+            f0: Some(107.0),
+            gender: Some(Gender::Male),
+            embedding: emb_021,
+        };
+        let ev_low = eval_signatures_split(&male_ref, &male_ref, &low_cos_synth, 1.5, 0.30, 0.26);
+        assert!(matches!(
+            ev_low.mismatch,
+            Some(VoiceMismatch::TimbreDrift { threshold, .. }) if (threshold - 0.26).abs() < 1e-5
+        ));
+
+        // 3) cos=0.27, но F0 заметно уехал (110 -> 142 Гц, diff=29% > 16%) -> брак с порогом 0.30
+        let shifted_f0_synth = VoiceRefSig {
+            f0: Some(142.0),
+            gender: Some(Gender::Male),
+            embedding: emb_027.clone(),
+        };
+        let ev_shift = eval_signatures_split(&male_ref, &male_ref, &shifted_f0_synth, 1.5, 0.30, 0.26);
+        assert!(matches!(
+            ev_shift.mismatch,
+            Some(VoiceMismatch::TimbreDrift { threshold, .. }) if (threshold - 0.30).abs() < 1e-5
+        ));
+        assert!(voice_rank_score(&ev_pass) > voice_rank_score(&ev_shift));
+
+        // 4) cos=0.27 без подтверждения F0 -> брак с порогом 0.30
+        let no_f0_synth = VoiceRefSig {
+            f0: None,
+            gender: None,
+            embedding: emb_027.clone(),
+        };
+        let ev_no_f0 = eval_signatures_split(&male_ref, &male_ref, &no_f0_synth, 1.5, 0.30, 0.26);
+        assert!(matches!(
+            ev_no_f0.mismatch,
+            Some(VoiceMismatch::TimbreDrift { threshold, .. }) if (threshold - 0.30).abs() < 1e-5
+        ));
+
+        // 5) Серая зона (155 -> 163 Гц, diff=5.2% <= 10%) при cos=0.27 -> проходит; 155 -> 180 Гц -> брак
+        let gray_ref = VoiceRefSig {
+            f0: Some(155.0),
+            gender: None,
+            embedding: Some(vec![1.0, 0.0, 0.0]),
+        };
+        let gray_close = VoiceRefSig {
+            f0: Some(163.0),
+            gender: None,
+            embedding: emb_027.clone(),
+        };
+        assert!(eval_signatures_split(&gray_ref, &gray_ref, &gray_close, 1.5, 0.30, 0.26).mismatch.is_none());
+        let gray_far = VoiceRefSig {
+            f0: Some(180.0),
+            gender: Some(Gender::Female),
+            embedding: emb_027,
+        };
+        assert!(matches!(
+            eval_signatures_split(&gray_ref, &gray_ref, &gray_far, 1.5, 0.30, 0.26).mismatch,
+            Some(VoiceMismatch::TimbreDrift { threshold, .. }) if (threshold - 0.30).abs() < 1e-5
+        ));
+
+        // 6) cos=0.32 >= 0.30 при F0 110 -> 142 (оба Male) -> проходит по верхнему порогу
+        let high_cos = VoiceRefSig {
+            f0: Some(142.0),
+            gender: Some(Gender::Male),
+            embedding: emb_032,
+        };
+        assert!(eval_signatures_split(&male_ref, &male_ref, &high_cos, 1.5, 0.30, 0.26).mismatch.is_none());
     }
 
     #[test]
