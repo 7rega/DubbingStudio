@@ -1128,6 +1128,18 @@ pub(crate) fn composite_emo_ref_anchor_budget(cap: f64, emo_dur: f64) -> Option<
     }
 }
 
+/// Сводная статистика сборки композитных Emo-Ref за один прогон `build_dub`.
+#[derive(Default)]
+struct CompositeEmoRefStats {
+    candidates_short: usize,
+    built: usize,
+    skipped_budget: usize,
+    skipped_gender_f0: usize,
+    skipped_low_cos: usize,
+    skipped_no_text: usize,
+    skipped_other: usize,
+}
+
 /// Если Emo-Ref короче порога (`< 3.6` с) и в пуле есть подходящий по WeSpeaker + F0 длинный якорь,
 /// собирает композитный WAV `[якорь] + [пауза] + [emo_ref]` и объединяет их `ref_text`.
 #[allow(clippy::too_many_arguments)]
@@ -1146,47 +1158,101 @@ fn maybe_build_composite_emo_ref(
     drama_audio_only: bool,
     anchor_pool: &crate::voice_qc::DramaAnchorPool,
     voice_qc: Option<&mut crate::voice_qc::VoiceQc>,
+    stats: &mut CompositeEmoRefStats,
 ) -> (PathBuf, Option<String>) {
-    if !emo_ref_composite_on || !is_drama3 || anchor_pool.is_empty() {
+    if !emo_ref_composite_on || !is_drama3 || emo_dur <= 0.0 || emo_dur >= crate::voice_qc::COMPOSITE_EMO_REF_MAX_SECS {
+        return (emo_wav, emo_text);
+    }
+    stats.candidates_short += 1;
+
+    if anchor_pool.is_empty() {
+        stats.skipped_other += 1;
+        eprintln!("[Emo-Ref] Фраза #{fi}: пропуск композита (пул якорей пуст, emo={emo_dur:.2}с)");
         return (emo_wav, emo_text);
     }
     let Some(max_anchor_dur) = composite_emo_ref_anchor_budget(cap, emo_dur) else {
+        stats.skipped_budget += 1;
+        eprintln!(
+            "[Emo-Ref] Фраза #{fi}: пропуск композита (нет места в капе {cap:.1}с для emo={emo_dur:.2}с)"
+        );
         return (emo_wav, emo_text);
     };
     let Some(vqc) = voice_qc else {
+        stats.skipped_other += 1;
         return (emo_wav, emo_text);
     };
     let emo_sig = vqc.signature_for(&emo_wav);
-    let Some((anchor, cos)) = anchor_pool.best_match_for_emo_ref(&emo_sig, s.start, s.end, max_anchor_dur) else {
-        return (emo_wav, emo_text);
-    };
-    let comp_text = if drama_audio_only {
-        None
-    } else {
-        let combined = crate::voice_qc::combine_composite_ref_text(&anchor.ref_text, emo_text.as_deref());
-        if combined.is_none() {
-            return (emo_wav, emo_text);
+    match anchor_pool.best_match_for_emo_ref(&emo_sig, s.start, s.end, max_anchor_dur) {
+        crate::voice_qc::AnchorMatchResult::Matched { anchor, cos } => {
+            let comp_text = if drama_audio_only {
+                None
+            } else {
+                let combined = crate::voice_qc::combine_composite_ref_text(&anchor.ref_text, emo_text.as_deref());
+                if combined.is_none() {
+                    stats.skipped_no_text += 1;
+                    eprintln!("[Emo-Ref] Фраза #{fi}: пропуск композита (пустой ref_text при audio_only=false)");
+                    return (emo_wav, emo_text);
+                }
+                combined
+            };
+            let comp_wav = wd.join(format!("emoref_comp_{sid}.wav"));
+            match crate::voice_qc::build_composite_emo_ref(
+                &anchor.wav_path,
+                &emo_wav,
+                &comp_wav,
+                crate::voice_qc::COMPOSITE_EMO_REF_GAP_MS,
+                ref_sr,
+            ) {
+                Ok(()) => {
+                    stats.built += 1;
+                    eprintln!(
+                        "[Emo-Ref] Фраза #{fi}: композитный реф (emo={emo_dur:.2}с + anchor={:.2}с, cos={cos:.2}) -> {}",
+                        anchor.dur,
+                        comp_wav.display()
+                    );
+                    (comp_wav, comp_text)
+                }
+                Err(e) => {
+                    stats.skipped_other += 1;
+                    eprintln!("[Emo-Ref] Фраза #{fi}: сбой сборки композитного рефа ({e}) -> обычный emo-реф");
+                    (emo_wav, emo_text)
+                }
+            }
         }
-        combined
-    };
-    let comp_wav = wd.join(format!("emoref_comp_{sid}.wav"));
-    match crate::voice_qc::build_composite_emo_ref(
-        &anchor.wav_path,
-        &emo_wav,
-        &comp_wav,
-        crate::voice_qc::COMPOSITE_EMO_REF_GAP_MS,
-        ref_sr,
-    ) {
-        Ok(()) => {
+        crate::voice_qc::AnchorMatchResult::OverBudget {
+            max_anchor_dur,
+            min_candidate_dur,
+            best_cos,
+        } => {
+            stats.skipped_budget += 1;
             eprintln!(
-                "[Emo-Ref] Фраза #{fi}: композитный реф (emo={emo_dur:.2}с + anchor={:.2}с, cos={cos:.2}) -> {}",
-                anchor.dur,
-                comp_wav.display()
+                "[Emo-Ref] Фраза #{fi}: пропуск композита (бюджет {max_anchor_dur:.2}с < мин. якорь {min_candidate_dur:.2}с, cos={best_cos:.2}, emo={emo_dur:.2}с)"
             );
-            (comp_wav, comp_text)
+            (emo_wav, emo_text)
         }
-        Err(e) => {
-            eprintln!("[Emo-Ref] Фраза #{fi}: сбой сборки композитного рефа ({e}) -> обычный emo-реф");
+        crate::voice_qc::AnchorMatchResult::GenderOrF0 {
+            emo_f0,
+            anchor_f0,
+            best_cos,
+        } => {
+            stats.skipped_gender_f0 += 1;
+            eprintln!(
+                "[Emo-Ref] Фраза #{fi}: пропуск композита (пол/F0: emo={emo_f0:.0}Гц vs anchor={anchor_f0:.0}Гц, cos={best_cos:.2})"
+            );
+            (emo_wav, emo_text)
+        }
+        crate::voice_qc::AnchorMatchResult::BelowThreshold { best_cos, threshold } => {
+            stats.skipped_low_cos += 1;
+            eprintln!(
+                "[Emo-Ref] Фраза #{fi}: пропуск композита (лучший cos={best_cos:.2} < {threshold:.2}, emo={emo_dur:.2}с)"
+            );
+            (emo_wav, emo_text)
+        }
+        crate::voice_qc::AnchorMatchResult::EmptyPool | crate::voice_qc::AnchorMatchResult::NoEmbedding => {
+            stats.skipped_other += 1;
+            eprintln!(
+                "[Emo-Ref] Фраза #{fi}: пропуск композита (нет эмбеддинга WeSpeaker или пустой пул, emo={emo_dur:.2}с)"
+            );
             (emo_wav, emo_text)
         }
     }
@@ -2278,6 +2344,7 @@ fn build_dub(
     } else {
         crate::voice_qc::DramaAnchorPool::default()
     };
+    let mut comp_stats = CompositeEmoRefStats::default();
     for &(fi, s) in segs.iter() {
         if paths.is_cancelled() {
             emit(progress, "tts", "⏹ Озвучка приостановлена пользователем");
@@ -2472,6 +2539,7 @@ fn build_dub(
                 proj.audio.drama_audio_only,
                 &drama_anchor_pool,
                 voice_qc.as_mut(),
+                &mut comp_stats,
             )
         } else {
             (ref_of(s), reftext_of(s))
@@ -2961,6 +3029,23 @@ fn build_dub(
         emit(progress, "mix", &format!(
             "укладка: {fit_over_cap}/{fit_total} сегментов выше капа ({frac:.0}%){drift}"
         ));
+    }
+    if emo_ref_composite_on && comp_stats.candidates_short > 0 {
+        emit(
+            progress,
+            "tts",
+            &format!(
+                "Drama 3 композитный Emo-Ref: собрано {} из {} (<{:.1}с); пропуски: бюджет={}, пол/F0={}, низкий cos={}, текст={}, прочее={}",
+                comp_stats.built,
+                comp_stats.candidates_short,
+                crate::voice_qc::COMPOSITE_EMO_REF_MAX_SECS,
+                comp_stats.skipped_budget,
+                comp_stats.skipped_gender_f0,
+                comp_stats.skipped_low_cos,
+                comp_stats.skipped_no_text,
+                comp_stats.skipped_other,
+            ),
+        );
     }
 
     // ── QC: ASR-верификация синтеза (выполняется только если qc_asr="1" в настройках) ──

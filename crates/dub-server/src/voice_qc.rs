@@ -1,6 +1,6 @@
 //! Пост-контроль тембра/пола (WeSpeaker + F0) и нарезка длинных многопредложных фраз на чанки.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use dub_core::Segment;
@@ -12,17 +12,20 @@ use crate::wavio;
 
 /// Порог косинусного сходства WeSpeaker по умолчанию для кросс-язычного клонирования.
 const DEFAULT_VOICE_COS_THRESHOLD: f32 = 0.30;
-/// Порог косинусного сходства WeSpeaker при подборе длинного якоря к Emo-Ref (один язык оригинала; калибровано в casting.rs).
-const DEFAULT_ANCHOR_MIN_COS: f32 = 0.42;
+/// Порог косинусного сходства WeSpeaker при подборе длинного якоря к Emo-Ref (один язык оригинала).
+const DEFAULT_ANCHOR_MIN_COS: f32 = 0.32;
+/// При высоком косинусе WeSpeaker допускаем выход разницы F0 за 35 Гц в серой зоне (150..=170 Гц) на эмоциях.
+const GRAY_F0_OVERRIDE_MIN_COS: f32 = 0.38;
 /// Порог длительности Emo-Ref (сек), ниже которого для Drama 3 подклеивается длинный якорь.
 pub const COMPOSITE_EMO_REF_MAX_SECS: f64 = 3.6;
 /// Пауза между длинным якорем и Emo-Ref в композитном референсе (мс).
 pub const COMPOSITE_EMO_REF_GAP_MS: u32 = 250;
 /// Максимальная медиана F0 (Гц) для спокойного якоря тембра (отсекает выкрики/фальцет).
 const MAX_ANCHOR_F0_HZ: f64 = 265.0;
-const ANCHOR_IDEAL_MIN_SECS: f64 = 4.0;
-const ANCHOR_IDEAL_MAX_SECS: f64 = 7.0;
-const ANCHOR_FALLBACK_MIN_SECS: f64 = 3.0;
+const ANCHOR_MIN_SECS: f64 = 3.0;
+const ANCHOR_MAX_SECS: f64 = 7.0;
+const ANCHOR_COMPACT_SPLIT_SECS: f64 = 4.5;
+const ANCHOR_POOL_LIMIT: usize = 48;
 /// Ширина пограничной зоны cos: при совпадении высоты F0 снижаем порог на эту величину.
 const TIMBRE_BAND_WIDTH: f32 = 0.04;
 /// Максимальное относительное отклонение F0 для допуска в пограничной зоне при одном уверенном поле (~±2.5 полутона).
@@ -476,7 +479,7 @@ pub fn concat_drama_chunks(chunks: &[Vec<f32>], sr: u32, gap_ms: u32) -> Vec<f32
     out
 }
 
-/// Порог косинуса WeSpeaker при подборе якоря к Emo-Ref (env `DUB_DRAMA_ANCHOR_COS`, дефолт `0.42`).
+/// Порог косинуса WeSpeaker при подборе якоря к Emo-Ref (env `DUB_DRAMA_ANCHOR_COS`, дефолт `0.32`).
 pub fn anchor_min_cos() -> f32 {
     std::env::var("DUB_DRAMA_ANCHOR_COS")
         .ok()
@@ -540,6 +543,132 @@ fn extract_anchor_bounds_and_text(s: &Segment, min_dur: f64, max_dur: f64) -> Op
     None
 }
 
+/// Результат подбора длинного якоря к Emo-Ref (с причиной отказа для диагностики).
+#[derive(Debug)]
+pub enum AnchorMatchResult<'a> {
+    Matched { anchor: &'a DramaAnchor, cos: f32 },
+    EmptyPool,
+    NoEmbedding,
+    OverBudget { max_anchor_dur: f64, min_candidate_dur: f64, best_cos: f32 },
+    GenderOrF0 { emo_f0: f64, anchor_f0: f64, best_cos: f32 },
+    BelowThreshold { best_cos: f32, threshold: f32 },
+}
+
+#[derive(Clone, Debug)]
+struct AnchorCandidate {
+    fi: usize,
+    ws: f64,
+    we: f64,
+    ref_text: String,
+    speaker: String,
+    score: f64,
+}
+
+/// Отбор чистых кандидатов в `[min_dur, max_dur]` в один проход (без обрыва на 4.0 с)
+/// с балансировкой по спикерам и наличием как компактных (`< 4.5` с), так и длинных (`>= 4.5` с) якорей.
+fn select_anchor_candidates(
+    segs: &[(usize, &Segment)],
+    min_dur: f64,
+    max_dur: f64,
+    limit: usize,
+) -> Vec<AnchorCandidate> {
+    let mut all: Vec<AnchorCandidate> = Vec::new();
+    for &(fi, s) in segs {
+        let Some((ws, we, txt)) = extract_anchor_bounds_and_text(s, min_dur, max_dur) else {
+            continue;
+        };
+        let dur = we - ws;
+        let cps = txt.chars().count() as f64 / dur.max(0.1);
+        if cps < 6.0 {
+            continue;
+        }
+        let spk = s.speaker.as_deref().unwrap_or("0");
+        let overlapped = segs.iter().any(|(_, o)| {
+            let ospk = o.speaker.as_deref().unwrap_or("0");
+            ospk != spk && o.start < we && o.end > ws
+        });
+        if overlapped {
+            continue;
+        }
+        let cps_score = (1.0 - (cps - 14.0).abs() / 14.0).clamp(0.2, 1.0);
+        let dur_score = (dur / max_dur).clamp(0.4, 1.0);
+        all.push(AnchorCandidate {
+            fi,
+            ws,
+            we,
+            ref_text: txt,
+            speaker: spk.to_string(),
+            score: cps_score * dur_score,
+        });
+    }
+
+    if all.len() <= limit {
+        all.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        return all;
+    }
+
+    let mut by_spk: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, c) in all.iter().enumerate() {
+        by_spk.entry(c.speaker.clone()).or_default().push(idx);
+    }
+    for list in by_spk.values_mut() {
+        list.sort_by(|&a, &b| {
+            all[b]
+                .score
+                .partial_cmp(&all[a].score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    }
+
+    let mut chosen: Vec<usize> = Vec::with_capacity(limit);
+    let mut used: HashSet<usize> = HashSet::new();
+
+    // 1. Сначала гарантируем каждому спикеру до 2 компактных (< 4.5с) и до 2 длинных (>= 4.5с) якорей.
+    for indices in by_spk.values() {
+        let mut compact_left = 2usize;
+        let mut long_left = 2usize;
+        for &idx in indices {
+            if chosen.len() >= limit {
+                break;
+            }
+            let dur = all[idx].we - all[idx].ws;
+            if dur < ANCHOR_COMPACT_SPLIT_SECS && compact_left > 0 {
+                compact_left -= 1;
+                if used.insert(idx) {
+                    chosen.push(idx);
+                }
+            } else if dur >= ANCHOR_COMPACT_SPLIT_SECS && long_left > 0 {
+                long_left -= 1;
+                if used.insert(idx) {
+                    chosen.push(idx);
+                }
+            }
+            if compact_left == 0 && long_left == 0 {
+                break;
+            }
+        }
+    }
+
+    // 2. Оставшиеся слоты добираем по общему скору.
+    if chosen.len() < limit {
+        let mut rest: Vec<usize> = (0..all.len()).filter(|i| !used.contains(i)).collect();
+        rest.sort_by(|&a, &b| {
+            all[b]
+                .score
+                .partial_cmp(&all[a].score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        for idx in rest {
+            if chosen.len() >= limit {
+                break;
+            }
+            chosen.push(idx);
+        }
+    }
+
+    chosen.into_iter().map(|i| all[i].clone()).collect()
+}
+
 /// Пул чистых длинных якорей оригинального вокала (44.1 кГц) для композитного Emo-Ref.
 #[derive(Clone, Debug, Default)]
 pub struct DramaAnchorPool {
@@ -547,7 +676,7 @@ pub struct DramaAnchorPool {
 }
 
 impl DramaAnchorPool {
-    /// Собрать пул чистых длинных фрагментов из оригинального вокала `vocals` (без перекрытий спикеров).
+    /// Собрать пул чистых длинных фрагментов (`3.0–7.0` с) из оригинального вокала `vocals`.
     pub fn build(
         segs: &[(usize, &Segment)],
         vocals: &Path,
@@ -560,41 +689,11 @@ impl DramaAnchorPool {
             return pool;
         }
 
-        let mut cands: Vec<(usize, f64, f64, String, f64)> = Vec::new();
-        for min_dur in [ANCHOR_IDEAL_MIN_SECS, ANCHOR_FALLBACK_MIN_SECS] {
-            cands.clear();
-            for &(fi, s) in segs {
-                let Some((ws, we, txt)) = extract_anchor_bounds_and_text(s, min_dur, ANCHOR_IDEAL_MAX_SECS) else {
-                    continue;
-                };
-                let dur = we - ws;
-                let cps = txt.chars().count() as f64 / dur.max(0.1);
-                if cps < 6.0 {
-                    continue;
-                }
-                let spk = s.speaker.as_deref().unwrap_or("0");
-                let overlapped = segs.iter().any(|(_, o)| {
-                    let ospk = o.speaker.as_deref().unwrap_or("0");
-                    ospk != spk && o.start < we && o.end > ws
-                });
-                if overlapped {
-                    continue;
-                }
-                let cps_score = (1.0 - (cps - 14.0).abs() / 14.0).clamp(0.2, 1.0);
-                let dur_score = (dur / ANCHOR_IDEAL_MAX_SECS).clamp(0.4, 1.0);
-                cands.push((fi, ws, we, txt, cps_score * dur_score));
-            }
-            if !cands.is_empty() {
-                break;
-            }
-        }
+        let cands = select_anchor_candidates(segs, ANCHOR_MIN_SECS, ANCHOR_MAX_SECS, ANCHOR_POOL_LIMIT);
 
-        cands.sort_by(|a, b| b.4.partial_cmp(&a.4).unwrap_or(std::cmp::Ordering::Equal));
-        cands.truncate(32);
-
-        for (fi, ws, we, ref_text, _) in cands {
-            let wav_path = wd.join(format!("drama_anchor_{fi}.wav"));
-            if media::trim(vocals, &wav_path, ws, we.max(ws + 0.05), 44_100).is_err() || !wav_path.is_file() {
+        for c in cands {
+            let wav_path = wd.join(format!("drama_anchor_{}.wav", c.fi));
+            if media::trim(vocals, &wav_path, c.ws, c.we.max(c.ws + 0.05), 44_100).is_err() || !wav_path.is_file() {
                 continue;
             }
             if smart_ref_on {
@@ -606,10 +705,10 @@ impl DramaAnchorPool {
             }
             pool.anchors.push(DramaAnchor {
                 wav_path,
-                ref_text,
-                seg_start: ws,
-                seg_end: we,
-                dur: we - ws,
+                ref_text: c.ref_text,
+                seg_start: c.ws,
+                seg_end: c.we,
+                dur: c.we - c.ws,
                 sig,
             });
         }
@@ -625,14 +724,14 @@ impl DramaAnchorPool {
         self.anchors.len()
     }
 
-    /// Подобрать ближайший по голосу WeSpeaker + F0 длинный якорь для `emo_sig` (игнорируя метку спикера диаризации).
+    /// Подобрать ближайший по голосу WeSpeaker + F0 якорь для `emo_sig` (игнорируя метку спикера диаризации).
     pub fn best_match_for_emo_ref(
         &self,
         emo_sig: &VoiceRefSig,
         seg_start: f64,
         seg_end: f64,
         max_anchor_dur: f64,
-    ) -> Option<(&DramaAnchor, f32)> {
+    ) -> AnchorMatchResult<'_> {
         self.best_match_with_threshold(emo_sig, seg_start, seg_end, max_anchor_dur, anchor_min_cos())
     }
 
@@ -643,14 +742,20 @@ impl DramaAnchorPool {
         seg_end: f64,
         max_anchor_dur: f64,
         min_cos: f32,
-    ) -> Option<(&DramaAnchor, f32)> {
-        let emo_emb = emo_sig.embedding.as_deref()?;
+    ) -> AnchorMatchResult<'_> {
+        if self.anchors.is_empty() {
+            return AnchorMatchResult::EmptyPool;
+        }
+        let Some(emo_emb) = emo_sig.embedding.as_deref() else {
+            return AnchorMatchResult::NoEmbedding;
+        };
+
         let mut best: Option<(&DramaAnchor, f32, f32)> = None;
+        let mut rejected_budget: Option<(f64, f32)> = None;
+        let mut rejected_f0: Option<(f64, f64, f32)> = None;
+        let mut best_low_cos: Option<f32> = None;
 
         for anchor in &self.anchors {
-            if anchor.dur > max_anchor_dur {
-                continue;
-            }
             // Не склеиваем фразу саму с собой.
             if anchor.seg_start < seg_end && anchor.seg_end > seg_start {
                 continue;
@@ -658,33 +763,66 @@ impl DramaAnchorPool {
             if anchor.sig.f0.is_some_and(|f| f > MAX_ANCHOR_F0_HZ) {
                 continue;
             }
-            if let (Some(ef0), Some(af0)) = (emo_sig.f0, anchor.sig.f0) {
-                let opposite_gender =
-                    matches!((emo_sig.gender, anchor.sig.gender), (Some(eg), Some(ag)) if eg != ag);
-                if opposite_gender {
-                    continue;
-                }
-                if (ef0 - af0).abs() > GENDER_FLIP_MIN_DELTA_HZ
-                    && (emo_sig.gender.is_none() || anchor.sig.gender.is_none())
-                {
-                    continue;
-                }
-            }
             let Some(anchor_emb) = anchor.sig.embedding.as_deref() else {
                 continue;
             };
             let cos = wavio::cosine_similarity(emo_emb, anchor_emb);
+
+            if let (Some(ef0), Some(af0)) = (emo_sig.f0, anchor.sig.f0) {
+                let opposite_gender =
+                    matches!((emo_sig.gender, anchor.sig.gender), (Some(eg), Some(ag)) if eg != ag);
+                let gray_zone_mismatch = (ef0 - af0).abs() > GENDER_FLIP_MIN_DELTA_HZ
+                    && (emo_sig.gender.is_none() || anchor.sig.gender.is_none())
+                    && cos < GRAY_F0_OVERRIDE_MIN_COS;
+                if opposite_gender || gray_zone_mismatch {
+                    if cos >= min_cos && rejected_f0.map_or(true, |(_, _, c)| cos > c) {
+                        rejected_f0 = Some((ef0, af0, cos));
+                    }
+                    continue;
+                }
+            }
+
             if cos < min_cos {
+                if best_low_cos.map_or(true, |c| cos > c) {
+                    best_low_cos = Some(cos);
+                }
                 continue;
             }
+
+            if anchor.dur > max_anchor_dur {
+                if rejected_budget.map_or(true, |(d, c)| anchor.dur < d || ((anchor.dur - d).abs() < 1e-3 && cos > c)) {
+                    rejected_budget = Some((anchor.dur, cos));
+                }
+                continue;
+            }
+
             // Лёгкий приоритет более длинного якоря при близком косинусе.
-            let rank = cos + (anchor.dur.min(ANCHOR_IDEAL_MAX_SECS) as f32) * 0.005;
+            let rank = cos + (anchor.dur.min(ANCHOR_MAX_SECS) as f32) * 0.005;
             if best.map_or(true, |(_, _, br)| rank > br) {
                 best = Some((anchor, cos, rank));
             }
         }
 
-        best.map(|(a, cos, _)| (a, cos))
+        if let Some((anchor, cos, _)) = best {
+            AnchorMatchResult::Matched { anchor, cos }
+        } else if let Some((min_candidate_dur, best_cos)) = rejected_budget {
+            AnchorMatchResult::OverBudget {
+                max_anchor_dur,
+                min_candidate_dur,
+                best_cos,
+            }
+        } else if let Some((emo_f0, anchor_f0, best_cos)) = rejected_f0 {
+            AnchorMatchResult::GenderOrF0 {
+                emo_f0,
+                anchor_f0,
+                best_cos,
+            }
+        } else {
+            AnchorMatchResult::BelowThreshold {
+                best_cos: best_low_cos.unwrap_or(0.0),
+                threshold: min_cos,
+            }
+        }
     }
 }
 
@@ -947,7 +1085,43 @@ mod tests {
     }
 
     #[test]
-    fn test_drama_anchor_pool_ignores_speaker_label_and_guards_gender() {
+    fn test_select_anchor_candidates_includes_3_to_4s_and_balances_speakers() {
+        let segs_owned = vec![
+            Segment {
+                id: "s0".into(),
+                start: 0.0,
+                end: 5.5,
+                speaker: Some("0".into()),
+                src_text: "This is a fairly long clean sentence spoken by speaker zero.".into(),
+                ..Default::default()
+            },
+            Segment {
+                id: "s1".into(),
+                start: 6.0,
+                end: 9.7,
+                speaker: Some("3".into()),
+                src_text: "Speaker three only has a three point seven second line here.".into(),
+                ..Default::default()
+            },
+            Segment {
+                id: "s2".into(),
+                start: 10.0,
+                end: 13.3,
+                speaker: Some("0".into()),
+                src_text: "Compact three point three second line from speaker zero.".into(),
+                ..Default::default()
+            },
+        ];
+        let seg_refs: Vec<(usize, &Segment)> = segs_owned.iter().enumerate().collect();
+        let cands = select_anchor_candidates(&seg_refs, ANCHOR_MIN_SECS, ANCHOR_MAX_SECS, 10);
+        let fis: Vec<usize> = cands.iter().map(|c| c.fi).collect();
+        assert!(fis.contains(&0));
+        assert!(fis.contains(&1), "3.7s line from speaker 3 must not be skipped");
+        assert!(fis.contains(&2), "3.3s compact line must also enter pool");
+    }
+
+    #[test]
+    fn test_drama_anchor_pool_ignores_speaker_label_and_reports_reasons() {
         let pool = DramaAnchorPool {
             anchors: vec![
                 DramaAnchor {
@@ -996,14 +1170,36 @@ mod tests {
         };
 
         // Текущий сегмент [1.0, 3.0] и женский голос отсекаются; выбирается male_true_match.
-        let (picked, cos) = pool
-            .best_match_with_threshold(&emo_sig, 1.0, 3.0, 8.0, 0.42)
-            .expect("should match male anchor");
-        assert_eq!(picked.wav_path, PathBuf::from("male_true_match.wav"));
-        assert!((cos - 0.85).abs() < 1e-4);
+        match pool.best_match_with_threshold(&emo_sig, 1.0, 3.0, 8.0, 0.32) {
+            AnchorMatchResult::Matched { anchor, cos } => {
+                assert_eq!(anchor.wav_path, PathBuf::from("male_true_match.wav"));
+                assert!((cos - 0.85).abs() < 1e-4);
+            }
+            other => panic!("expected Matched, got {other:?}"),
+        }
 
-        // Слишком высокий порог отбрасывает совпадение.
-        assert!(pool.best_match_with_threshold(&emo_sig, 1.0, 3.0, 8.0, 0.90).is_none());
+        // В серой зоне F0 (160 Гц, delta = 45 > 35) при высоком WeSpeaker (0.85 >= 0.38) якорь допускается.
+        let gray_emo = VoiceRefSig {
+            f0: Some(160.0),
+            gender: None,
+            embedding: Some(vec![1.0, 0.0, 0.0]),
+        };
+        assert!(matches!(
+            pool.best_match_with_threshold(&gray_emo, 1.0, 3.0, 8.0, 0.32),
+            AnchorMatchResult::Matched { .. }
+        ));
+
+        // При бюджете 4.0 с 6-секундный якорь даёт причину OverBudget.
+        assert!(matches!(
+            pool.best_match_with_threshold(&emo_sig, 1.0, 3.0, 4.0, 0.32),
+            AnchorMatchResult::OverBudget { .. }
+        ));
+
+        // Слишком высокий порог даёт BelowThreshold.
+        assert!(matches!(
+            pool.best_match_with_threshold(&emo_sig, 1.0, 3.0, 8.0, 0.90),
+            AnchorMatchResult::BelowThreshold { .. }
+        ));
     }
 
     #[test]
