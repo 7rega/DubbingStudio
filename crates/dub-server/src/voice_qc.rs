@@ -1195,10 +1195,16 @@ mod tests {
             AnchorMatchResult::OverBudget { .. }
         ));
 
-        // Слишком высокий порог даёт BelowThreshold.
+        // Женский кандидат с cos=0.99 при пороге 0.90 отсекается по полу/F0 (GenderOrF0).
         assert!(matches!(
             pool.best_match_with_threshold(&emo_sig, 1.0, 3.0, 8.0, 0.90),
-            AnchorMatchResult::BelowThreshold { .. }
+            AnchorMatchResult::GenderOrF0 { .. }
+        ));
+
+        // Порог выше всех кандидатов (0.995) даёт BelowThreshold с best_cos от мужского кандидата (0.85).
+        assert!(matches!(
+            pool.best_match_with_threshold(&emo_sig, 1.0, 3.0, 8.0, 0.995),
+            AnchorMatchResult::BelowThreshold { best_cos, .. } if (best_cos - 0.85).abs() < 1e-4
         ));
     }
 
