@@ -168,6 +168,54 @@ impl DiarIndex {
         }
         cur_end
     }
+
+    /// Найти самую позднюю границу конца чужого спикера до (или на) `start`.
+    /// Используется для ограничения расширения начала реплики влево: если чужой turn закончился
+    /// перед `start`, возвращает его `end`; если чужой turn перекрывает `start` (`t.start < start < t.end`),
+    /// возвращает `Some(start)`, запрещая сдвиг влево.
+    pub fn prev_other_speaker_end(&self, start: f64, speaker: i32) -> Option<f64> {
+        if self.turns.is_empty() {
+            return None;
+        }
+        let mut limit: Option<f64> = None;
+        for t in &self.turns {
+            if t.start >= start {
+                break;
+            }
+            if t.speaker == speaker {
+                continue;
+            }
+            let end_clamped = t.end.min(start);
+            limit = Some(limit.map_or(end_clamped, |cur| cur.max(end_clamped)));
+        }
+        limit
+    }
+
+    /// Найти самую раннюю границу начала чужого спикера после (или на) `end`.
+    /// Используется для ограничения расширения хвоста реплики вправо: если чужой turn начинается
+    /// после `end`, возвращает его `start`; если чужой turn перекрывает `end` (`t.start < end < t.end`),
+    /// возвращает `Some(end)`, запрещая сдвиг вправо.
+    pub fn next_other_speaker_start(&self, end: f64, speaker: i32) -> Option<f64> {
+        if self.turns.is_empty() {
+            return None;
+        }
+        let from = self.first_candidate(end);
+        let mut limit: Option<f64> = None;
+        for t in &self.turns[from..] {
+            if t.speaker == speaker {
+                continue;
+            }
+            if t.end <= end {
+                continue;
+            }
+            let start_clamped = t.start.max(end);
+            limit = Some(limit.map_or(start_clamped, |cur| cur.min(start_clamped)));
+            if t.start >= end {
+                break;
+            }
+        }
+        limit
+    }
 }
 
 /// Удобный свободный вызов: спикер для одной реплики по срезу turn'ов (строит временный индекс).
@@ -268,5 +316,25 @@ mod tests {
         assert_eq!(idx.active_turn_end(13.5, 0), Some(15.8));
         assert_eq!(idx.active_turn_end(24.9, 1), Some(27.0));
         assert_eq!(idx.active_turn_end(18.0, 0), None);
+    }
+
+    #[test]
+    fn other_speaker_bounds_prevent_bleed_and_handle_overlap() {
+        let turns = vec![t(0.0, 2.0, 0), t(2.05, 4.0, 1), t(3.8, 5.0, 2)];
+        let idx = DiarIndex::new(&turns);
+
+        // Начало реплики спикера 1: чужой спикер 0 закончился в 2.0
+        assert_eq!(idx.prev_other_speaker_end(2.08, 1), Some(2.0));
+        // Начало первой реплики спикера 0: чужих спикеров раньше нет
+        assert_eq!(idx.prev_other_speaker_end(0.05, 0), None);
+        // Перекрытие: чужой спикер 1 ещё говорит на start=3.9 спикера 2 -> запрет сдвига влево
+        assert_eq!(idx.prev_other_speaker_end(3.9, 2), Some(3.9));
+
+        // Конец реплики спикера 0: чужой спикер 1 начинается в 2.05
+        assert_eq!(idx.next_other_speaker_start(1.98, 0), Some(2.05));
+        // Перекрытие: чужой спикер 2 уже начал говорить на end=3.95 спикера 1 -> запрет сдвига вправо
+        assert_eq!(idx.next_other_speaker_start(3.95, 1), Some(3.95));
+        // Конец последней реплики: чужих спикеров позже нет
+        assert_eq!(idx.next_other_speaker_start(4.9, 2), None);
     }
 }

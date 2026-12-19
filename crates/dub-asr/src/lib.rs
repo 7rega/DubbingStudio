@@ -77,8 +77,10 @@ fn exec_config() -> ExecutionConfig {
 }
 
 pub use segment::{
-    ends_sentence, segment_words, segment_words_with_diarization, Segment, Word, SEG_IDEAL_DUR,
-    SEG_MAX_DUR, SEG_MAX_GAP,
+    apply_segment_padding, apply_segment_padding_with_limits, ends_sentence, segment_words,
+    segment_words_with_diarization, segment_words_with_diarization_and_padding,
+    segment_words_with_padding, Segment, SegmentPadding, Word, SEG_IDEAL_DUR, SEG_MAX_DUR,
+    SEG_MAX_GAP,
 };
 
 /// Целевая частота parakeet-rs.
@@ -185,6 +187,9 @@ pub struct SpeakerSegment {
 pub trait AsrEngine {
     /// Actual language reported by ASR, separate from the requested "auto".
     fn detected_language(&self) -> Option<String> { None }
+    /// Включить или выключить статические отступы границ сегментов (используется CrisperWhisper:
+    /// отключается при `auto_align`, чтобы не наслаивать отступы поверх Forced Aligner).
+    fn set_static_padding_enabled(&mut self, _enabled: bool) {}
     fn transcribe(&mut self, wav: &Path, lang: &str) -> Result<Vec<Segment>, AsrError>;
     fn transcribe_turns(&mut self, wav: &Path, turns: &[Turn], lang: &str) -> Result<Vec<SpeakerSegment>, AsrError>;
     /// Словный поток аудиофайла с таймкодами каждого слова.

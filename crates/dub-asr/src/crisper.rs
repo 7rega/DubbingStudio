@@ -10,9 +10,10 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use audiocpp::{AudiocppClient, AudiocppServer, AudiocppServerOpts};
+use crate::reconcile::DiarIndex;
 use crate::segment::{
-    clean_bracket_tag, segment_words, segment_words_with_diarization, Segment, Word, SEG_MAX_DUR,
-    SEG_MAX_GAP,
+    apply_segment_padding_with_limits, clean_bracket_tag, segment_words_with_diarization_and_padding,
+    segment_words_with_padding, Segment, SegmentPadding, Word, SEG_MAX_DUR, SEG_MAX_GAP,
 };
 use crate::whisper_lang::whisper_code;
 use crate::{AsrEngine, AsrError, SpeakerSegment, Turn};
@@ -27,6 +28,7 @@ pub struct CrisperWhisperAsr {
     pub langid_model: PathBuf,
     pub backend: String,
     pub mode: String, // "verbatim" | "intended"
+    pub padding: SegmentPadding,
     pub detected_language: Arc<Mutex<Option<String>>>,
     pub server_instance: Arc<Mutex<Option<AudiocppServer>>>,
 }
@@ -60,6 +62,7 @@ impl CrisperWhisperAsr {
             langid_model: langid_model.into(),
             backend: backend.into(),
             mode: mode.into(),
+            padding: SegmentPadding::CRISPER_DEFAULT,
             detected_language: Arc::new(Mutex::new(None)),
             server_instance: Arc::new(Mutex::new(None)),
         }
@@ -152,15 +155,23 @@ impl AsrEngine for CrisperWhisperAsr {
         self.detected_language.lock().unwrap().clone()
     }
 
+    fn set_static_padding_enabled(&mut self, enabled: bool) {
+        self.padding = if enabled {
+            SegmentPadding::CRISPER_DEFAULT
+        } else {
+            SegmentPadding::NONE
+        };
+    }
+
     fn transcribe(&mut self, wav: &Path, lang: &str) -> Result<Vec<Segment>, AsrError> {
         let words = self.transcribe_words(wav, lang)?;
-        Ok(segment_words(&words, SEG_MAX_GAP, SEG_MAX_DUR))
+        Ok(segment_words_with_padding(&words, SEG_MAX_GAP, SEG_MAX_DUR, self.padding))
     }
 
     fn transcribe_turns(&mut self, wav: &Path, turns: &[Turn], lang: &str) -> Result<Vec<SpeakerSegment>, AsrError> {
         let words = self.transcribe_words(wav, lang)?;
         if turns.is_empty() {
-            return Ok(segment_words(&words, SEG_MAX_GAP, SEG_MAX_DUR)
+            return Ok(segment_words_with_padding(&words, SEG_MAX_GAP, SEG_MAX_DUR, self.padding)
                 .into_iter()
                 .map(|s| SpeakerSegment {
                     start: s.start,
@@ -177,19 +188,41 @@ impl AsrEngine for CrisperWhisperAsr {
             buckets[idx].push(w);
         }
 
-        let mut out = Vec::new();
+        let mut segs: Vec<Segment> = Vec::new();
         for (i, ws) in buckets.into_iter().enumerate() {
-            for s in segment_words(&ws, SEG_MAX_GAP, SEG_MAX_DUR) {
-                out.push(SpeakerSegment {
-                    start: s.start,
-                    end: s.end,
-                    text: s.text,
-                    speaker: turns[i].speaker,
-                });
+            for mut s in segment_words_with_padding(&ws, SEG_MAX_GAP, SEG_MAX_DUR, SegmentPadding::NONE) {
+                s.speaker = Some(turns[i].speaker.to_string());
+                segs.push(s);
             }
         }
-        out.sort_by(|a, b| a.start.total_cmp(&b.start));
-        Ok(out)
+        segs.sort_by(|a, b| a.start.total_cmp(&b.start));
+
+        let diar_index = DiarIndex::new(turns);
+        let mut min_starts = Vec::with_capacity(segs.len());
+        let mut max_ends = Vec::with_capacity(segs.len());
+        for s in &segs {
+            let spk = s.speaker.as_deref().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0);
+            let min_start = diar_index.prev_other_speaker_end(s.start, spk).unwrap_or(0.0);
+            let mut max_end = diar_index
+                .active_turn_end(s.start, spk)
+                .map_or(f64::MAX, |e| e + 0.20);
+            if let Some(next_start) = diar_index.next_other_speaker_start(s.end, spk) {
+                max_end = max_end.min(next_start);
+            }
+            min_starts.push(min_start);
+            max_ends.push(max_end);
+        }
+        apply_segment_padding_with_limits(&mut segs, &min_starts, &max_ends, self.padding);
+
+        Ok(segs
+            .into_iter()
+            .map(|s| SpeakerSegment {
+                start: s.start,
+                end: s.end,
+                text: s.text,
+                speaker: s.speaker.as_deref().and_then(|v| v.parse::<i32>().ok()).unwrap_or(0),
+            })
+            .collect())
     }
 
     fn transcribe_words(&mut self, wav: &Path, lang: &str) -> Result<Vec<Word>, AsrError> {
@@ -222,6 +255,12 @@ impl AsrEngine for CrisperWhisperAsr {
 
     fn transcribe_with_diar(&mut self, wav: &Path, turns: &[Turn], lang: &str) -> Result<Vec<Segment>, AsrError> {
         let words = self.transcribe_words(wav, lang)?;
-        Ok(segment_words_with_diarization(&words, turns, SEG_MAX_GAP, SEG_MAX_DUR))
+        Ok(segment_words_with_diarization_and_padding(
+            &words,
+            turns,
+            SEG_MAX_GAP,
+            SEG_MAX_DUR,
+            self.padding,
+        ))
     }
 }

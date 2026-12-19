@@ -165,6 +165,79 @@ pub fn clean_bracket_tag(word: &str) -> Option<String> {
     }
 }
 
+/// Настройки двусторонних отступов границ сегмента (без изменения таймкодов отдельных слов).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SegmentPadding {
+    /// Расширение начала сегмента влево (сек), например `0.04` (40 мс).
+    pub lead_in_sec: f64,
+    /// Расширение конца сегмента вправо (сек), например `0.08` (80 мс).
+    pub tail_sec: f64,
+    /// Минимальный зазор, который обязан сохраняться между соседними сегментами (сек), например `0.05` (50 мс).
+    pub min_gap_sec: f64,
+}
+
+impl SegmentPadding {
+    pub const NONE: Self = Self {
+        lead_in_sec: 0.0,
+        tail_sec: 0.0,
+        min_gap_sec: 0.0,
+    };
+
+    pub const CRISPER_DEFAULT: Self = Self {
+        lead_in_sec: 0.04,
+        tail_sec: 0.08,
+        min_gap_sec: 0.05,
+    };
+}
+
+/// Двустороннее расширение границ сегментов (`seg.start` и `seg.end`) без изменения таймкодов слов.
+///
+/// На каждой паузе сначала резервируется `min_gap_sec`, затем приоритетно расширяется хвост
+/// предыдущего сегмента (до `tail_sec` и `max_ends[i]`), а остаток свободного места отдаётся
+/// началу следующего сегмента (до `lead_in_sec` и `min_starts[i + 1]`).
+pub fn apply_segment_padding_with_limits(
+    segs: &mut [Segment],
+    min_starts: &[f64],
+    max_ends: &[f64],
+    padding: SegmentPadding,
+) {
+    let lead = padding.lead_in_sec.max(0.0);
+    let tail = padding.tail_sec.max(0.0);
+    let min_gap = padding.min_gap_sec.max(0.0);
+    if segs.is_empty() || (lead == 0.0 && tail == 0.0) {
+        return;
+    }
+
+    let first_start = segs[0].start;
+    let first_lo = min_starts.first().copied().unwrap_or(0.0).max(0.0).min(first_start);
+    segs[0].start = (first_start - lead).max(first_lo);
+
+    let len = segs.len();
+    for i in 0..(len - 1) {
+        let cur_end = segs[i].end;
+        let next_start = segs[i + 1].start;
+        let avail = (next_start - cur_end - min_gap).max(0.0);
+
+        let hi = max_ends.get(i).copied().unwrap_or(f64::MAX).max(cur_end);
+        let used_tail = tail.min(avail).min((hi - cur_end).max(0.0));
+        segs[i].end = cur_end + used_tail;
+
+        let rem = (avail - used_tail).max(0.0);
+        let lo = min_starts.get(i + 1).copied().unwrap_or(0.0).max(0.0).min(next_start);
+        let used_lead = lead.min(rem).min((next_start - lo).max(0.0));
+        segs[i + 1].start = next_start - used_lead;
+    }
+
+    let last = len - 1;
+    let last_end = segs[last].end;
+    let last_hi = max_ends.get(last).copied().unwrap_or(f64::MAX).max(last_end);
+    segs[last].end = (last_end + tail).min(last_hi);
+}
+
+pub fn apply_segment_padding(segs: &mut [Segment], padding: SegmentPadding) {
+    apply_segment_padding_with_limits(segs, &[], &[], padding);
+}
+
 /// Мягкое расширение границы конца сегмента в тишину (tail cushion):
 /// до +0.18с (180 мс) в последующую тишину, оставляя безопасный зазор не менее 50 мс
 /// до начала следующего сегмента и не выходя за лимит turns диаризации (если задан).
@@ -222,6 +295,24 @@ fn join_words(ws: &[Word]) -> String {
 /// - 12.0–15.0с (жёлтая зона): ищем запятую или заметную паузу >=0.35с;
 /// - >15.0с (жёсткий предохранитель): разрез по max_dur.
 pub fn segment_words(words: &[Word], max_gap: f64, max_dur: f64) -> Vec<Segment> {
+    let mut out = segment_words_raw(words, max_gap, max_dur);
+    apply_tail_cushion(&mut out, 0.18, 0.05);
+    out
+}
+
+/// Вариант `segment_words` с настраиваемыми двусторонними отступами без изменения таймкодов слов.
+pub fn segment_words_with_padding(
+    words: &[Word],
+    max_gap: f64,
+    max_dur: f64,
+    padding: SegmentPadding,
+) -> Vec<Segment> {
+    let mut out = segment_words_raw(words, max_gap, max_dur);
+    apply_segment_padding(&mut out, padding);
+    out
+}
+
+fn segment_words_raw(words: &[Word], max_gap: f64, max_dur: f64) -> Vec<Segment> {
     let mut segs: Vec<Vec<Word>> = Vec::new();
     let mut cur: Vec<Word> = Vec::new();
 
@@ -254,7 +345,7 @@ pub fn segment_words(words: &[Word], max_gap: f64, max_dur: f64) -> Vec<Segment>
         segs.push(cur);
     }
 
-    let mut out: Vec<Segment> = segs
+    let out: Vec<Segment> = segs
         .into_iter()
         .filter_map(|ws| {
             let clean_ws: Vec<Word> = ws
@@ -283,7 +374,6 @@ pub fn segment_words(words: &[Word], max_gap: f64, max_dur: f64) -> Vec<Segment>
             })
         })
         .collect();
-    apply_tail_cushion(&mut out, 0.18, 0.05);
     out
 }
 
@@ -306,7 +396,40 @@ pub fn segment_words_with_diarization(
     if turns.is_empty() {
         return segment_words(words, max_gap, max_dur);
     }
+    let (mut out, _min_starts, max_ends) =
+        segment_words_with_diarization_raw(words, turns, max_gap, max_dur, false);
+    apply_tail_cushion_with_limits(&mut out, &max_ends, 0.18, 0.05);
+    out
+}
 
+/// Вариант `segment_words_with_diarization` с настраиваемыми двусторонними отступами без изменения
+/// таймкодов слов и с защитой от заезда на соседнего спикера по границам диаризации.
+pub fn segment_words_with_diarization_and_padding(
+    words: &[Word],
+    turns: &[crate::Turn],
+    max_gap: f64,
+    max_dur: f64,
+    padding: SegmentPadding,
+) -> Vec<Segment> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    if turns.is_empty() {
+        return segment_words_with_padding(words, max_gap, max_dur, padding);
+    }
+    let (mut out, min_starts, max_ends) =
+        segment_words_with_diarization_raw(words, turns, max_gap, max_dur, true);
+    apply_segment_padding_with_limits(&mut out, &min_starts, &max_ends, padding);
+    out
+}
+
+fn segment_words_with_diarization_raw(
+    words: &[Word],
+    turns: &[crate::Turn],
+    max_gap: f64,
+    max_dur: f64,
+    clamp_other_speaker_bounds: bool,
+) -> (Vec<Segment>, Vec<f64>, Vec<f64>) {
     let diar_index = crate::reconcile::DiarIndex::new(turns);
     let mut tagged: Vec<(Word, i32)> = words
         .iter()
@@ -384,8 +507,9 @@ pub fn segment_words_with_diarization(
 
     // Для каждого сегмента определяем доминантного спикера по всему интервалу [start, end].
     // Акустические пословные метки Whisper являются абсолютным авторитетом для начала и конца речи.
+    let mut min_starts = Vec::with_capacity(raw_segs.len());
     let mut turn_limits = Vec::with_capacity(raw_segs.len());
-    let mut out: Vec<Segment> = raw_segs
+    let out: Vec<Segment> = raw_segs
         .into_iter()
         .filter_map(|ws| {
             let clean_ws: Vec<Word> = ws
@@ -428,6 +552,17 @@ pub fn segment_words_with_diarization(
                     }
                 }
             }
+            let min_allowed_start = if clamp_other_speaker_bounds {
+                diar_index.prev_other_speaker_end(start, spk).unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if clamp_other_speaker_bounds {
+                if let Some(next_start) = diar_index.next_other_speaker_start(end, spk) {
+                    max_allowed_end = max_allowed_end.min(next_start);
+                }
+            }
+            min_starts.push(min_allowed_start);
             turn_limits.push(max_allowed_end);
             Some(Segment {
                 start,
@@ -438,8 +573,7 @@ pub fn segment_words_with_diarization(
             })
         })
         .collect();
-    apply_tail_cushion_with_limits(&mut out, &turn_limits, 0.18, 0.05);
-    out
+    (out, min_starts, turn_limits)
 }
 
 #[cfg(test)]
@@ -639,5 +773,100 @@ mod tests {
         assert!((segs[0].end - 1.18).abs() < 0.001);
         // Второй (последний) сегмент тоже расширяется на +180 мс (3.0 -> 3.18)
         assert!((segs[1].end - 3.18).abs() < 0.001);
+    }
+
+    #[test]
+    fn crisper_padding_moves_segment_bounds_without_mutating_words() {
+        let words = vec![
+            w("First", 0.50, 0.80),
+            w("sentence.", 0.80, 1.00),
+            w("Second", 2.00, 2.30),
+            w("sentence.", 2.30, 2.60),
+        ];
+        let segs = segment_words_with_padding(&words, 0.8, 15.0, SegmentPadding::CRISPER_DEFAULT);
+        assert_eq!(segs.len(), 2);
+
+        assert!((segs[0].start - 0.46).abs() < 1e-6);
+        assert!((segs[0].end - 1.08).abs() < 1e-6);
+        assert!((segs[1].start - 1.96).abs() < 1e-6);
+        assert!((segs[1].end - 2.68).abs() < 1e-6);
+
+        // Таймкоды слов остаются исходными
+        assert!((segs[0].words.first().unwrap().start - 0.50).abs() < 1e-6);
+        assert!((segs[0].words.last().unwrap().end - 1.00).abs() < 1e-6);
+        assert!((segs[1].words.first().unwrap().start - 2.00).abs() < 1e-6);
+        assert!((segs[1].words.last().unwrap().end - 2.60).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crisper_padding_clamps_first_segment_to_zero() {
+        let words = vec![w("Hello.", 0.015, 0.50)];
+        let segs = segment_words_with_padding(&words, 0.8, 15.0, SegmentPadding::CRISPER_DEFAULT);
+        assert_eq!(segs.len(), 1);
+        assert!((segs[0].start - 0.0).abs() < 1e-6);
+        assert!((segs[0].end - 0.58).abs() < 1e-6);
+        assert!((segs[0].words[0].start - 0.015).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crisper_padding_prioritizes_tail_and_preserves_min_gap() {
+        // Пауза 0.10с, min_gap 0.05с -> доступно 0.05с (всё уходит в хвост первого сегмента)
+        let words_tight = vec![w("One.", 0.50, 1.00), w("Two.", 1.10, 1.50)];
+        let segs_tight =
+            segment_words_with_padding(&words_tight, 0.8, 15.0, SegmentPadding::CRISPER_DEFAULT);
+        assert_eq!(segs_tight.len(), 2);
+        assert!((segs_tight[0].end - 1.05).abs() < 1e-6);
+        assert!((segs_tight[1].start - 1.10).abs() < 1e-6);
+        assert!((segs_tight[1].start - segs_tight[0].end - 0.05).abs() < 1e-6);
+
+        // Пауза 0.14с, min_gap 0.05с -> доступно 0.09с (+0.08 в хвост первого, -0.01 в начало второго)
+        let words_partial = vec![w("One.", 0.50, 1.00), w("Two.", 1.14, 1.50)];
+        let segs_partial =
+            segment_words_with_padding(&words_partial, 0.8, 15.0, SegmentPadding::CRISPER_DEFAULT);
+        assert_eq!(segs_partial.len(), 2);
+        assert!((segs_partial[0].end - 1.08).abs() < 1e-6);
+        assert!((segs_partial[1].start - 1.13).abs() < 1e-6);
+        assert!((segs_partial[1].start - segs_partial[0].end - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crisper_padding_none_leaves_word_bounds_exact() {
+        let words = vec![w("First.", 0.50, 1.00), w("Second.", 1.50, 2.00)];
+        let segs = segment_words_with_padding(&words, 0.8, 15.0, SegmentPadding::NONE);
+        assert_eq!(segs.len(), 2);
+        assert!((segs[0].start - 0.50).abs() < 1e-6);
+        assert!((segs[0].end - 1.00).abs() < 1e-6);
+        assert!((segs[1].start - 1.50).abs() < 1e-6);
+        assert!((segs[1].end - 2.00).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crisper_padding_respects_other_speaker_diarization_bounds() {
+        // Чужой спикер 0 говорит [0.0, 1.0], но его слово оборвалось в 0.75.
+        // Между сегментами пауза 0.27с (места хватило бы на +0.08 и -0.04), но старт спикера 1
+        // обязан остановиться на конце чужого turn'а (1.00), а хвост — на начале спикера 2 (1.54).
+        let words = vec![w("Hi.", 0.20, 0.75), w("Hey.", 1.02, 1.50)];
+        let turns = vec![
+            Turn { start: 0.0, end: 1.00, speaker: 0 },
+            Turn { start: 1.02, end: 1.51, speaker: 1 },
+            Turn { start: 1.54, end: 2.00, speaker: 2 },
+        ];
+        let segs = segment_words_with_diarization_and_padding(
+            &words,
+            &turns,
+            0.8,
+            15.0,
+            SegmentPadding::CRISPER_DEFAULT,
+        );
+        assert_eq!(segs.len(), 2);
+        // Хвост спикера 0: 0.75 + 0.08 = 0.83
+        assert!((segs[0].end - 0.83).abs() < 1e-6);
+        // Начало спикера 1 ограничено концом спикера 0 (1.00), а не 1.02 - 0.04 = 0.98
+        assert!((segs[1].start - 1.00).abs() < 1e-6, "старт спикера 1 должен быть 1.00, получено: {}", segs[1].start);
+        // Хвост спикера 1 ограничен началом спикера 2 (1.54), а не 1.50 + 0.08 = 1.58
+        assert!((segs[1].end - 1.54).abs() < 1e-6, "хвост спикера 1 должен быть 1.54, получено: {}", segs[1].end);
+        // Слова не тронуты
+        assert!((segs[1].words[0].start - 1.02).abs() < 1e-6);
+        assert!((segs[1].words[0].end - 1.50).abs() < 1e-6);
     }
 }

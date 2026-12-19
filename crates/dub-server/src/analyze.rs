@@ -482,6 +482,20 @@ fn ends_sentence_text(text: &str, next_text: Option<&str>) -> bool {
     dub_asr::ends_sentence(last_word, first_next)
 }
 
+/// Исходные границы сегмента по его словам (`extra["words"]`), если они присутствуют и валидны.
+/// Нужны `merge_short_turns` и клампу конца файла, чтобы статические отступы (`-40 / +80 мс`) не
+/// искажали реальную паузу между репликами.
+fn segment_word_bounds(s: &Segment) -> Option<(f64, f64)> {
+    let arr = s.extra.get("words")?.as_array()?;
+    let first_start = arr.first()?.get("start")?.as_f64()?;
+    let last_end = arr.last()?.get("end")?.as_f64()?;
+    if first_start.is_finite() && last_end.is_finite() && last_end >= first_start {
+        Some((first_start, last_end))
+    } else {
+        None
+    }
+}
+
 /// Слить короткие огрызки ОДНОГО спикера в одну фразу (#115). Whisper дробит предложение на «If» +
 /// «they find you.» — каждый огрызок озвучивается отдельно и звучит рвано. Клеим сосед в предыдущий,
 /// если: тот же спикер, зазор < 0.35с, хотя бы один из двух короткий (<1.6с), суммарно ≤12с и <200 симв.
@@ -503,7 +517,9 @@ fn merge_short_turns(segs: &mut Vec<Segment>) {
     for s in src {
         if let Some(last) = out.last_mut() {
             let same_spk = last.speaker == s.speaker;
-            let gap = s.start - last.end;
+            let prev_end = segment_word_bounds(last).map(|(_, e)| e).unwrap_or(last.end);
+            let next_start = segment_word_bounds(&s).map(|(st, _)| st).unwrap_or(s.start);
+            let gap = next_start - prev_end;
             let short = (last.end - last.start) < SHORT || (s.end - s.start) < SHORT;
             let dur_ok = (s.end - last.start) <= MAX_DUR;
             let ch_ok = last.src_text.chars().count() + s.src_text.chars().count() < MAX_CH;
@@ -793,6 +809,11 @@ pub fn run(args: &AnalyzeArgs, paths: &AnalyzePaths, progress: &Progress) -> Res
         // Backend локального ASR (Parakeet onnx CUDA-EP/CPU, Whisper cuda/cpu) — до создания движка/сессии.
         std::env::set_var("DUB_ASR_BACKEND", crate::models::stage_backend(&paths.models_root, "asr_backend"));
         let mut asr = crate::models::build_engine(&paths.asr);
+        if args.auto_align {
+            // При auto_align отключаем статические отступы (актуально для CrisperWhisper),
+            // чтобы не наслаивать их поверх границ Forced Aligner (speech_edges.rs).
+            asr.set_static_padding_enabled(false);
+        }
         let turns: &[dub_asr::Turn] = diar.as_ref().map(|d| d.turns.as_slice()).unwrap_or(&[]);
         let nsp = diar.as_ref().map(|d| d.n_speakers).unwrap_or(1).max(1);
         emit(
@@ -847,6 +868,17 @@ pub fn run(args: &AnalyzeArgs, paths: &AnalyzePaths, progress: &Progress) -> Res
         merge_short_turns(&mut segments);
         if segments.len() != before {
             emit(progress, "asr", &format!("слияние огрызков: {before} -> {} сегментов", segments.len()));
+        }
+    }
+
+    // Не позволяем статическим отступам (+80 мс и т.п.) вылезать за реальную длительность ролика,
+    // при этом не обрезая фактический конец последнего слова.
+    if meta.duration > 0.0 {
+        for s in &mut segments {
+            if s.end > meta.duration {
+                let min_end = segment_word_bounds(s).map(|(_, e)| e).unwrap_or(s.start);
+                s.end = meta.duration.max(min_end);
+            }
         }
     }
 
@@ -1125,4 +1157,54 @@ pub fn run(args: &AnalyzeArgs, paths: &AnalyzePaths, progress: &Progress) -> Res
     bench.finish(|m| emit(progress, "bench", m));
 
     Ok(proj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg_with_words(id: &str, start: f64, end: f64, word_start: f64, word_end: f64, text: &str) -> Segment {
+        let mut extra = serde_json::Map::new();
+        extra.insert(
+            "words".into(),
+            json!([{ "word": text, "start": word_start, "end": word_end }]),
+        );
+        Segment {
+            id: id.to_string(),
+            start,
+            end,
+            speaker: Some("0".to_string()),
+            src_text: text.to_string(),
+            tgt_text: String::new(),
+            voice: None,
+            dirty: false,
+            ckpt: None,
+            extra,
+        }
+    }
+
+    #[test]
+    fn merge_short_turns_uses_word_bounds_over_padded_edges() {
+        // Реальная пауза по словам: 1.40 - 1.00 = 0.40с (>= 0.35с -> НЕ сливать).
+        // Пауза по расширенным границам (-40/+80 мс): 1.36 - 1.08 = 0.28с (< 0.35с).
+        let mut segs = vec![
+            seg_with_words("s0", 0.46, 1.08, 0.50, 1.00, "Wait"),
+            seg_with_words("s1", 1.36, 1.88, 1.40, 1.80, "here"),
+        ];
+        merge_short_turns(&mut segs);
+        assert_eq!(segs.len(), 2, "статические отступы не должны вызывать ложную склейку");
+    }
+
+    #[test]
+    fn merge_short_turns_still_merges_true_short_gap() {
+        let mut segs = vec![
+            seg_with_words("s0", 0.46, 1.08, 0.50, 1.00, "If"),
+            seg_with_words("s1", 1.16, 1.88, 1.20, 1.80, "you go."),
+        ];
+        merge_short_turns(&mut segs);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].src_text, "If you go.");
+        assert!((segs[0].start - 0.46).abs() < 1e-6);
+        assert!((segs[0].end - 1.88).abs() < 1e-6);
+    }
 }
