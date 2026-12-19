@@ -20,6 +20,7 @@ import { usePlaybackStore } from "./lib/playbackStore";
 import { SubtitleListPane } from "./components/SubtitleListPane";
 import { TiledWaveformTrack, TimelinePlayhead, TimelineSegmentBlock, TimelineVocalDelimiter } from "./components/TimelineParts";
 import { longestMergeChain, mergeKey, releaseBoundaryAudio } from "./lib/regroup";
+import { buildMergePayload, buildSplitPayload } from "./lib/segmentEdit";
 import SettingsModal from "./components/settings/SettingsModal";
 import ModelsFolder from "./components/ModelsFolder";
 import OpenRouterKey from "./components/OpenRouterKey";
@@ -3512,73 +3513,54 @@ function MultiTrackTimeline({
   const handleSplitSegment = async (seg: Project["segments"][number], splitT: number) => {
     const cur = useStore.getState().project;
     if (!cur) return;
-    const t = Math.max(seg.start + 0.1, Math.min(seg.end - 0.1, Math.round(splitT * 100) / 100));
-    const ratio = (t - seg.start) / Math.max(0.1, seg.end - seg.start);
-    const srcWords = (seg.src_text || "").trim().split(/\s+/);
-    const tgtWords = (seg.tgt_text || "").trim().split(/\s+/);
-    const srcSplitIdx = Math.max(1, Math.min(srcWords.length - 1, Math.round(srcWords.length * ratio)));
-    const tgtSplitIdx = Math.max(1, Math.min(tgtWords.length - 1, Math.round(tgtWords.length * ratio)));
-
-    const s1_src = srcWords.slice(0, srcSplitIdx).join(" ");
-    const s2_src = srcWords.slice(srcSplitIdx).join(" ");
-    const s1_tgt = tgtWords.slice(0, tgtSplitIdx).join(" ");
-    const s2_tgt = tgtWords.slice(tgtSplitIdx).join(" ");
+    const liveSeg = cur.segments.find((s) => s.id === seg.id) ?? seg;
+    const payload = buildSplitPayload(liveSeg, splitT);
+    if (!payload) return;
 
     useStore.getState().pushHistory(cur);
     useStore.getState().setRendered(false);
     try {
-      await api.patch(pid, { op: "segment", id: seg.id, start: seg.start, end: t, src_text: s1_src, tgt_text: s1_tgt });
-      const fresh = await api.patch(pid, {
-        op: "add_segment",
-        id: `u${Date.now().toString(36)}`,
-        start: t,
-        end: seg.end,
-        speaker: seg.speaker ?? "0",
-        src_text: s2_src,
-        tgt_text: s2_tgt,
-      });
+      const fresh = await api.patch(pid, payload);
       setProject(fresh);
       useStore.getState().bump();
       playSfx("notify");
-    } catch { /* ignore */ }
+    } catch (err) {
+      console.error("Failed to split segment:", err);
+    }
   };
 
   const handleMergePrevious = async (seg: Project["segments"][number]) => {
     const cur = useStore.getState().project;
     if (!cur) return;
-    const idx = cur.segments.findIndex((s) => s.id === seg.id);
-    if (idx <= 0) return;
-    const prev = cur.segments[idx - 1];
-    const mergedSrc = `${prev.src_text} ${seg.src_text}`.trim();
-    const mergedTgt = `${prev.tgt_text} ${seg.tgt_text}`.trim();
+    const payload = buildMergePayload(cur.segments, seg.id, "prev");
+    if (!payload) return;
     useStore.getState().pushHistory(cur);
     useStore.getState().setRendered(false);
     try {
-      await api.patch(pid, { op: "segment", id: prev.id, end: seg.end, src_text: mergedSrc, tgt_text: mergedTgt });
-      const fresh = await api.patch(pid, { op: "del_segments", ids: [seg.id] });
+      const fresh = await api.patch(pid, payload);
       setProject(fresh);
       useStore.getState().bump();
       playSfx("notify");
-    } catch { /* ignore */ }
+    } catch (err) {
+      console.error("Failed to merge with previous segment:", err);
+    }
   };
 
   const handleMergeNext = async (seg: Project["segments"][number]) => {
     const cur = useStore.getState().project;
     if (!cur) return;
-    const idx = cur.segments.findIndex((s) => s.id === seg.id);
-    if (idx < 0 || idx >= cur.segments.length - 1) return;
-    const next = cur.segments[idx + 1];
-    const mergedSrc = `${seg.src_text} ${next.src_text}`.trim();
-    const mergedTgt = `${seg.tgt_text} ${next.tgt_text}`.trim();
+    const payload = buildMergePayload(cur.segments, seg.id, "next");
+    if (!payload) return;
     useStore.getState().pushHistory(cur);
     useStore.getState().setRendered(false);
     try {
-      await api.patch(pid, { op: "segment", id: seg.id, end: next.end, src_text: mergedSrc, tgt_text: mergedTgt });
-      const fresh = await api.patch(pid, { op: "del_segments", ids: [next.id] });
+      const fresh = await api.patch(pid, payload);
       setProject(fresh);
       useStore.getState().bump();
       playSfx("notify");
-    } catch { /* ignore */ }
+    } catch (err) {
+      console.error("Failed to merge with next segment:", err);
+    }
   };
 
   const handleSetVolume = async (seg: Project["segments"][number], volPct: number | null) => {
@@ -4951,42 +4933,37 @@ function Editor() {
     };
   }, [play, hasDubTrack]);
 
-  // Text-cursor split helper (Ctrl+Enter in text area)
+  // Text-cursor split helper (Ctrl+Enter / Ctrl+K in text area)
   const handleSplitAtTextCursor = async (seg: Project["segments"][number], textarea: HTMLTextAreaElement) => {
+    const cur = useStore.getState().project;
+    if (!cur) return;
+    const liveSeg = cur.segments.find((s) => s.id === seg.id) ?? seg;
     const pos = textarea.selectionStart;
-    const text = textarea.value || seg.tgt_text || "";
+    const text = textarea.value || liveSeg.tgt_text || "";
     if (pos <= 0 || pos >= text.length) return;
     const text1 = text.slice(0, pos).trim();
     const text2 = text.slice(pos).trim();
     if (!text1 || !text2) return;
 
     const ratio = text1.length / Math.max(1, text.length);
-    const totalDur = seg.end - seg.start;
-    const splitT = Math.round((seg.start + totalDur * ratio) * 100) / 100;
-    const t = Math.max(seg.start + 0.1, Math.min(seg.end - 0.1, splitT));
+    const totalDur = liveSeg.end - liveSeg.start;
+    const splitT = liveSeg.start + totalDur * ratio;
+    const payload = buildSplitPayload(liveSeg, splitT, {
+      ratioOverride: ratio,
+      tgtTextOverride: [text1, text2],
+    });
+    if (!payload) return;
 
-    const srcWords = (seg.src_text || "").trim().split(/\s+/);
-    const srcSplitIdx = Math.max(1, Math.min(srcWords.length - 1, Math.round(srcWords.length * ratio)));
-    const s1_src = srcWords.slice(0, srcSplitIdx).join(" ");
-    const s2_src = srcWords.slice(srcSplitIdx).join(" ");
-
-    pushHistory(p);
+    pushHistory(cur);
     setRendered(false);
     try {
-      await api.patch(pid, { op: "segment", id: seg.id, start: seg.start, end: t, src_text: s1_src, tgt_text: text1 });
-      const fresh = await api.patch(pid, {
-        op: "add_segment",
-        id: `u${Date.now().toString(36)}`,
-        start: t,
-        end: seg.end,
-        speaker: seg.speaker ?? "0",
-        src_text: s2_src,
-        tgt_text: text2,
-      });
+      const fresh = await api.patch(pid, payload);
       setProject(fresh);
       bump();
       playSfx("notify");
-    } catch { /* ignore */ }
+    } catch (err) {
+      console.error("Failed to split segment at text cursor:", err);
+    }
   };
 
   // Global Ctrl+K hotkey for splitting active segment at playhead
@@ -5003,35 +4980,19 @@ function Editor() {
         if (activeSeg) {
           const t = Math.round(curScrub * 100) / 100;
           if (t > activeSeg.start + 0.1 && t < activeSeg.end - 0.1) {
-            const ratio = (t - activeSeg.start) / Math.max(0.1, activeSeg.end - activeSeg.start);
-            const srcWords = (activeSeg.src_text || "").trim().split(/\s+/);
-            const tgtWords = (activeSeg.tgt_text || "").trim().split(/\s+/);
-            const srcSplitIdx = Math.max(1, Math.min(srcWords.length - 1, Math.round(srcWords.length * ratio)));
-            const tgtSplitIdx = Math.max(1, Math.min(tgtWords.length - 1, Math.round(tgtWords.length * ratio)));
-
-            const s1_src = srcWords.slice(0, srcSplitIdx).join(" ");
-            const s2_src = srcWords.slice(srcSplitIdx).join(" ");
-            const s1_tgt = tgtWords.slice(0, tgtSplitIdx).join(" ");
-            const s2_tgt = tgtWords.slice(tgtSplitIdx).join(" ");
-
+            const payload = buildSplitPayload(activeSeg, t);
+            if (!payload) return;
             pushHistory(curProj);
             setRendered(false);
-            api.patch(pid, { op: "segment", id: activeSeg.id, start: activeSeg.start, end: t, src_text: s1_src, tgt_text: s1_tgt })
-              .then(() => api.patch(pid, {
-                op: "add_segment",
-                id: `u${Date.now().toString(36)}`,
-                start: t,
-                end: activeSeg.end,
-                speaker: activeSeg.speaker ?? "0",
-                src_text: s2_src,
-                tgt_text: s2_tgt,
-              }))
+            api.patch(pid, payload)
               .then((fresh) => {
                 setProject(fresh);
                 bump();
                 playSfx("notify");
               })
-              .catch(() => {});
+              .catch((err) => {
+                console.error("Failed to split segment via hotkey:", err);
+              });
           }
         }
       }

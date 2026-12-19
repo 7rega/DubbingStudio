@@ -331,7 +331,9 @@ export function useEditorBridge(ctx: EditorContext): void {
     const at = numberArg("editor_segment_split", given, "at") ?? ctx.scrub;
     ctx.setLane("subs");
     showElement(rowOf(id));
-    const fresh = await edit("editor_segment_split", "split_segment", { ...given, id, at });
+    const { at: _at, ...rest } = given;
+    void _at;
+    const fresh = await edit("editor_segment_split", "split_segment", { ...rest, id, split_at: at });
     const place = fresh.segments.findIndex((x) => x.id === id);
     const halves = fresh.segments.slice(place, place + 2);
     ctx.seek(at);

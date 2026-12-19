@@ -521,7 +521,8 @@ fn op_add_segment(p: &mut Project, edit: &Value) -> PatchResult {
     // Строим Segment через JSON — #[serde(flatten)] extra заполняется пустым объектом сам.
     let seg: dub_core::Segment = serde_json::from_value(serde_json::json!({
         "id": id, "start": start, "end": end, "speaker": speaker,
-        "src_text": "", "tgt_text": s(edit, "tgt_text").unwrap_or_default(),
+        "src_text": s(edit, "src_text").unwrap_or_default(),
+        "tgt_text": s(edit, "tgt_text").unwrap_or_default(),
         "voice": Value::Null, "dirty": true,
     }))
     .map_err(|e| (400, format!("bad segment: {e}")))?;
@@ -559,6 +560,8 @@ fn op_split_segment(p: &mut Project, edit: &Value) -> PatchResult {
         seg1.src_text = t;
     }
     crate::segment_cache::invalidate_audio(seg1);
+    crate::alignment::invalidate_words(seg1);
+    seg1.extra.remove("regenerated");
     seg1.dirty = true;
 
     // 2-я часть (новый сегмент)
@@ -573,6 +576,8 @@ fn op_split_segment(p: &mut Project, edit: &Value) -> PatchResult {
         seg2.src_text = t;
     }
     crate::segment_cache::invalidate_audio(&mut seg2);
+    crate::alignment::invalidate_words(&mut seg2);
+    seg2.extra.remove("regenerated");
     seg2.dirty = true;
 
     p.segments.insert(idx + 1, seg2);
@@ -592,10 +597,25 @@ fn op_merge_segments(p: &mut Project, edit: &Value) -> PatchResult {
     for target_id in &ids_list {
         let pos = p.segments.iter().position(|s| s.id == *target_id)
             .ok_or_else(|| (404, format!("segment {target_id:?} not found")))?;
-        indices.push(pos);
+        if !indices.contains(&pos) {
+            indices.push(pos);
+        }
+    }
+    if indices.len() < 2 {
+        return Err((400, "merge_segments requires at least 2 distinct segment ids".into()));
     }
 
+    // Сортируем по времени начала (и по позиции в списке при совпадении), чтобы порядок текста,
+    // min_start и сохраняемый сегмент не зависели от порядка ids в запросе.
+    indices.sort_by(|&a, &b| {
+        p.segments[a]
+            .start
+            .total_cmp(&p.segments[b].start)
+            .then_with(|| a.cmp(&b))
+    });
+
     let first_idx = indices[0];
+    let first_id = p.segments[first_idx].id.clone();
     let min_start = p.segments[first_idx].start;
     let mut max_end = p.segments[first_idx].end;
     let mut combined_src = Vec::new();
@@ -614,6 +634,11 @@ fn op_merge_segments(p: &mut Project, edit: &Value) -> PatchResult {
         }
     }
 
+    let to_remove: std::collections::BTreeSet<String> = indices[1..]
+        .iter()
+        .map(|&idx| p.segments[idx].id.clone())
+        .collect();
+
     let first_seg = &mut p.segments[first_idx];
     first_seg.start = min_start;
     first_seg.end = max_end;
@@ -628,10 +653,13 @@ fn op_merge_segments(p: &mut Project, edit: &Value) -> PatchResult {
         first_seg.src_text = combined_src.join(" ");
     }
     crate::segment_cache::invalidate_audio(first_seg);
+    crate::alignment::invalidate_words(first_seg);
+    first_seg.extra.remove("regenerated");
     first_seg.dirty = true;
 
-    let to_remove: std::collections::BTreeSet<String> = ids_list[1..].iter().cloned().collect();
-    p.segments.retain(|s| !to_remove.contains(&s.id));
+    p.segments.retain(|s| s.id == first_id || !to_remove.contains(&s.id));
+    p.segments
+        .sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
     p.audio.mix_dirty = true;
     Ok(())
 }
@@ -1186,14 +1214,54 @@ mod tests {
     }
 
     #[test]
+    fn add_segment_preserves_src_text() {
+        let mut p = Project::default();
+        apply(
+            &mut p,
+            &json!({
+                "op": "add_segment",
+                "id": "u1",
+                "start": 0.0,
+                "end": 1.0,
+                "src_text": "hello world",
+                "tgt_text": "привет мир"
+            }),
+        )
+        .unwrap();
+        assert_eq!(p.segments.len(), 1);
+        assert_eq!(p.segments[0].src_text, "hello world");
+        assert_eq!(p.segments[0].tgt_text, "привет мир");
+
+        apply(
+            &mut p,
+            &json!({
+                "op": "add_segment",
+                "id": "u2",
+                "start": 1.0,
+                "end": 2.0
+            }),
+        )
+        .unwrap();
+        assert_eq!(p.segments[1].src_text, "");
+        assert_eq!(p.segments[1].tgt_text, "");
+    }
+
+    #[test]
     fn split_segment_divides_text_and_time() {
         let mut p = proj_with_seg();
+        p.segments[0].voice = Some("actor.wav".into());
+        p.segments[0].extra.insert("lane".into(), json!(1));
+        p.segments[0].extra.insert("words".into(), json!([{"word": "hi", "start": 0.0, "end": 1.0, "score": 1.0}]));
+        p.segments[0].extra.insert("alignment_words".into(), json!({"version": "v1"}));
+        p.segments[0].extra.insert("regenerated".into(), json!(true));
         apply(
             &mut p,
             &json!({
                 "op": "split_segment",
                 "id": "s0",
                 "split_at": 0.5,
+                "src_text_1": "part 1",
+                "src_text_2": "part 2",
                 "tgt_text_1": "часть 1",
                 "tgt_text_2": "часть 2"
             }),
@@ -1203,12 +1271,22 @@ mod tests {
         assert_eq!(p.segments[0].id, "s0");
         assert_eq!(p.segments[0].start, 0.0);
         assert_eq!(p.segments[0].end, 0.5);
+        assert_eq!(p.segments[0].src_text, "part 1");
         assert_eq!(p.segments[0].tgt_text, "часть 1");
         assert!(p.segments[0].dirty);
+        assert!(!p.segments[0].extra.contains_key("words"));
+        assert!(!p.segments[0].extra.contains_key("alignment_words"));
+        assert!(!p.segments[0].extra.contains_key("regenerated"));
 
         assert_eq!(p.segments[1].start, 0.5);
         assert_eq!(p.segments[1].end, 1.0);
+        assert_eq!(p.segments[1].src_text, "part 2");
         assert_eq!(p.segments[1].tgt_text, "часть 2");
+        assert_eq!(p.segments[1].voice.as_deref(), Some("actor.wav"));
+        assert_eq!(p.segments[1].extra.get("lane"), Some(&json!(1)));
+        assert!(!p.segments[1].extra.contains_key("words"));
+        assert!(!p.segments[1].extra.contains_key("alignment_words"));
+        assert!(!p.segments[1].extra.contains_key("regenerated"));
         assert!(p.segments[1].dirty);
         assert!(p.audio.mix_dirty);
     }
@@ -1248,6 +1326,52 @@ mod tests {
         assert_eq!(p.segments[0].end, 2.5);
         assert_eq!(p.segments[0].src_text, "hello world");
         assert_eq!(p.segments[0].tgt_text, "привет мир");
+        assert!(p.segments[0].dirty);
+        assert!(p.audio.mix_dirty);
+    }
+
+    #[test]
+    fn merge_segments_sorts_reversed_ids_and_invalidates_words() {
+        let mut p = Project::default();
+        let mut s1 = dub_core::Segment {
+            id: "s1".into(),
+            start: 0.0,
+            end: 1.0,
+            src_text: "hello".into(),
+            tgt_text: "привет".into(),
+            ..Default::default()
+        };
+        s1.extra.insert("words".into(), json!([{"word": "hello", "start": 0.0, "end": 1.0, "score": 1.0}]));
+        s1.extra.insert("alignment_words".into(), json!({"version": "v1"}));
+        s1.extra.insert("regenerated".into(), json!(true));
+        p.segments.push(s1);
+        p.segments.push(dub_core::Segment {
+            id: "s2".into(),
+            start: 1.0,
+            end: 2.5,
+            src_text: "world".into(),
+            tgt_text: "мир".into(),
+            ..Default::default()
+        });
+
+        apply(
+            &mut p,
+            &json!({
+                "op": "merge_segments",
+                "ids": ["s2", "s1"]
+            }),
+        )
+        .unwrap();
+
+        assert_eq!(p.segments.len(), 1);
+        assert_eq!(p.segments[0].id, "s1");
+        assert_eq!(p.segments[0].start, 0.0);
+        assert_eq!(p.segments[0].end, 2.5);
+        assert_eq!(p.segments[0].src_text, "hello world");
+        assert_eq!(p.segments[0].tgt_text, "привет мир");
+        assert!(!p.segments[0].extra.contains_key("words"));
+        assert!(!p.segments[0].extra.contains_key("alignment_words"));
+        assert!(!p.segments[0].extra.contains_key("regenerated"));
         assert!(p.segments[0].dirty);
         assert!(p.audio.mix_dirty);
     }
