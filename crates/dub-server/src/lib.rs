@@ -41,6 +41,7 @@ mod ocr;
 mod patch;
 mod record;
 mod regroup;
+mod ref_builder;
 mod segment_cache;
 mod render;
 mod setup;
@@ -878,8 +879,8 @@ async fn record_stop(State(st): State<AppState>) -> Json<Value> {
     Json(json!({ "name": name, "voices": list_voice_names(&st.voices_dir) }))
 }
 
-/// POST /projects/{pid}/speaker-voice {speaker, name} — сделать голос из спикера: вырезать его
-/// длиннейшую реплику из источника → voices/<name>.wav (16k mono, <=12с). Порт «Сделать голос» Higgs.
+/// POST /projects/{pid}/speaker-voice {speaker, name} — сделать голос из спикера:
+/// отбор чистых реплик и (при необходимости) склейка до `higgs_ref_secs` → voices/<name>.wav (16k mono).
 async fn speaker_voice(
     State(st): State<AppState>,
     axum::extract::Path(pid): axum::extract::Path<String>,
@@ -895,46 +896,66 @@ async fn speaker_voice(
     };
     let want = body.get("speaker").and_then(|v| v.as_str()).unwrap_or("0").to_string();
     let name = sanitize_voice_name(body.get("name").and_then(|v| v.as_str()).unwrap_or(""));
-    // длиннейшая реплика спикера.
-    let cand = proj
+    let ref_secs = models::higgs_ref_secs(&st.models_root);
+    let has_any_line = proj
         .segments
         .iter()
-        .filter(|s| s.speaker.as_deref().unwrap_or("0") == want)
-        .max_by(|a, b| (a.end - a.start).partial_cmp(&(b.end - b.start)).unwrap_or(std::cmp::Ordering::Equal));
-    let Some(cand) = cand else {
+        .any(|s| ref_builder::normalize_speaker_key(s.speaker.as_deref()) == ref_builder::normalize_speaker_key(Some(&want)));
+    if !has_any_line {
         return (StatusCode::BAD_REQUEST, "у спикера нет реплик").into_response();
-    };
-    let (start, end) = (cand.start, cand.end.min(cand.start + 12.0));
-    let ref_text = cand.src_text.trim().to_string();   // реф-текст = расшифровка реплики (как Higgs build_speaker_reference)
+    }
     let input = std::fs::read_to_string(dir.join("source.txt")).unwrap_or_default();
     let input = if !input.trim().is_empty() { PathBuf::from(input.trim()) } else { dir.join("source.mp4") };
+    let cached_voc = dir.join("stems").join("vocals.wav");
     let out = st.voices_dir.join(format!("{name}.wav"));
     let txt = st.voices_dir.join(format!("{name}.txt"));
     let voices_dir = st.voices_dir.clone();
+    let models_root = st.models_root.clone();
     let cli = st.bsroformer_cli.clone();
     let model = st.bsroformer_model.clone();
+    let segs = proj.segments.clone();
     let tmp = dir.join("_voicecut");
     let res = tokio::task::spawn_blocking(move || {
         std::fs::create_dir_all(&voices_dir).ok();
         std::fs::create_dir_all(&tmp).ok();
-        let raw = tmp.join("cut.wav");
-        media::trim(&input, &raw, start, end, 16_000)?;
-        // очистка голоса: вокал-сепарация (Mel-Band Roformer) убирает фон/музыку из рефа (как voiceclean в
-        // Higgs) — клон цепляется за чистый голос. Движку нужен 44.1к; без установленного движка -> сырой клип.
-        let src_for_ref = if cli.is_file() && model.is_file() {
-            let clip44 = tmp.join("cut44.wav");
-            match media::extract_audio(&raw, &clip44, 44_100, 2)
-                .and_then(|_| dub_sep::separate(&clip44, &tmp.join("stems"), &cli, &model).map_err(|e| e.to_string()))
-            {
-                Ok(sep) => sep.vocals,
-                Err(_) => raw.clone(),
-            }
+
+        let voc_for_plan = if cached_voc.is_file() { Some(cached_voc.as_path()) } else { None };
+        let mut vqc = if voc_for_plan.is_some() {
+            Some(voice_qc::VoiceQc::load(&models_root))
         } else {
-            raw.clone()
+            None
         };
-        media::to_16k_mono(&src_for_ref, &out)?;   // реф в 16k mono
-        if !ref_text.is_empty() {
-            let _ = std::fs::write(&txt, &ref_text);   // голос несёт свой ref-текст в библиотеке
+        let plan = ref_builder::plan_single_speaker_ref(&want, &segs, voc_for_plan, ref_secs, vqc.as_mut())
+            .ok_or_else(|| "у спикера нет подходящих реплик для референса".to_string())?;
+        let spans = plan.spans();
+        let ref_text = plan.exact_joined_text();
+
+        if cached_voc.is_file() {
+            media::concat_reference_spans_sr(&cached_voc, &spans, &out, 16_000, ref_builder::REF_PAUSE_MS)?;
+        } else if cli.is_file() && model.is_file() {
+            // Сепарация каждого отобранного куска (без смещения границ и без двойной склейки с шумом)
+            let mut clean_parts: Vec<PathBuf> = Vec::with_capacity(spans.len());
+            for (i, &(sp_s, sp_e)) in spans.iter().enumerate() {
+                let raw = tmp.join(format!("cut_{i}.wav"));
+                media::trim(&input, &raw, sp_s, sp_e, 16_000)?;
+                let clip44 = tmp.join(format!("cut44_{i}.wav"));
+                let part = match media::extract_audio(&raw, &clip44, 44_100, 2)
+                    .and_then(|_| dub_sep::separate(&clip44, &tmp.join(format!("stems_{i}")), &cli, &model).map_err(|e| e.to_string()))
+                {
+                    Ok(sep) => sep.vocals,
+                    Err(_) => raw,
+                };
+                clean_parts.push(part);
+            }
+            media::concat_reference_clips_sr(&clean_parts, &out, 16_000, ref_builder::REF_PAUSE_MS)?;
+        } else {
+            media::concat_reference_spans_sr(&input, &spans, &out, 16_000, ref_builder::REF_PAUSE_MS)?;
+        }
+
+        if let Some(ref rt) = ref_text {
+            let _ = std::fs::write(&txt, rt);
+        } else {
+            let _ = std::fs::remove_file(&txt);
         }
         let _ = std::fs::remove_dir_all(&tmp);
         Ok::<(), String>(())

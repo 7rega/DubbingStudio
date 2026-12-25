@@ -248,6 +248,14 @@ impl VoiceQc {
         self.embedder.is_some()
     }
 
+    /// Вычислить сигнатуру напрямую из mono-сэмплов произвольного SR (без записи временного WAV).
+    pub fn signature_from_samples(&mut self, samples: &[f32], sr: u32) -> VoiceRefSig {
+        if samples.is_empty() || sr == 0 {
+            return VoiceRefSig::default();
+        }
+        sig_from_samples(samples, sr, &mut self.embedder)
+    }
+
     /// Сигнатура референсного WAV (кэшируется по пути).
     pub fn signature_for(&mut self, wav: &Path) -> VoiceRefSig {
         if let Some(cached) = self.ref_cache.get(wav) {
@@ -488,11 +496,18 @@ pub fn anchor_min_cos() -> f32 {
         .unwrap_or(DEFAULT_ANCHOR_MIN_COS)
 }
 
+/// Признак вручную назначенного имени актёра (непустая строка, не состоящая целиком из ASCII-цифр).
+pub fn is_manual_actor_name(raw: Option<&str>) -> bool {
+    let t = raw.map(str::trim).unwrap_or("");
+    !t.is_empty() && !t.chars().all(|c| c.is_ascii_digit())
+}
+
 /// Один чистый длинный якорь голоса для стабилизации тембра короткого Emo-Ref в Drama 3.
 #[derive(Clone, Debug)]
 pub struct DramaAnchor {
     pub wav_path: PathBuf,
     pub ref_text: String,
+    pub speaker: String,
     pub seg_start: f64,
     pub seg_end: f64,
     pub dur: f64,
@@ -706,6 +721,7 @@ impl DramaAnchorPool {
             pool.anchors.push(DramaAnchor {
                 wav_path,
                 ref_text: c.ref_text,
+                speaker: crate::ref_builder::normalize_speaker_key(Some(&c.speaker)),
                 seg_start: c.ws,
                 seg_end: c.we,
                 dur: c.we - c.ws,
@@ -725,6 +741,7 @@ impl DramaAnchorPool {
     }
 
     /// Подобрать ближайший по голосу WeSpeaker + F0 якорь для `emo_sig` (игнорируя метку спикера диаризации).
+    #[allow(dead_code)]
     pub fn best_match_for_emo_ref(
         &self,
         emo_sig: &VoiceRefSig,
@@ -732,9 +749,39 @@ impl DramaAnchorPool {
         seg_end: f64,
         max_anchor_dur: f64,
     ) -> AnchorMatchResult<'_> {
-        self.best_match_with_threshold(emo_sig, seg_start, seg_end, max_anchor_dur, anchor_min_cos())
+        self.best_match_filtered(emo_sig, seg_start, seg_end, max_anchor_dur, anchor_min_cos(), None)
     }
 
+    /// Подобрать якорь для `emo_sig`: если `target_speaker` — вручную назначенное имя актёра,
+    /// сначала ищем среди якорей этого же актёра (с проверкой WeSpeaker + F0), и только при неудаче
+    /// откатываемся к глобальному пулу. Для числовых ID авто-диаризации — сразу глобальный поиск.
+    pub fn best_match_for_emo_ref_with_speaker(
+        &self,
+        emo_sig: &VoiceRefSig,
+        seg_start: f64,
+        seg_end: f64,
+        max_anchor_dur: f64,
+        target_speaker: Option<&str>,
+    ) -> AnchorMatchResult<'_> {
+        let min_cos = anchor_min_cos();
+        if is_manual_actor_name(target_speaker) {
+            let norm = crate::ref_builder::normalize_speaker_key(target_speaker);
+            let same_actor = self.best_match_filtered(
+                emo_sig,
+                seg_start,
+                seg_end,
+                max_anchor_dur,
+                min_cos,
+                Some(&norm),
+            );
+            if matches!(same_actor, AnchorMatchResult::Matched { .. }) {
+                return same_actor;
+            }
+        }
+        self.best_match_filtered(emo_sig, seg_start, seg_end, max_anchor_dur, min_cos, None)
+    }
+
+    #[cfg(test)]
     fn best_match_with_threshold(
         &self,
         emo_sig: &VoiceRefSig,
@@ -742,6 +789,18 @@ impl DramaAnchorPool {
         seg_end: f64,
         max_anchor_dur: f64,
         min_cos: f32,
+    ) -> AnchorMatchResult<'_> {
+        self.best_match_filtered(emo_sig, seg_start, seg_end, max_anchor_dur, min_cos, None)
+    }
+
+    fn best_match_filtered(
+        &self,
+        emo_sig: &VoiceRefSig,
+        seg_start: f64,
+        seg_end: f64,
+        max_anchor_dur: f64,
+        min_cos: f32,
+        only_speaker: Option<&str>,
     ) -> AnchorMatchResult<'_> {
         if self.anchors.is_empty() {
             return AnchorMatchResult::EmptyPool;
@@ -756,6 +815,11 @@ impl DramaAnchorPool {
         let mut best_low_cos: Option<f32> = None;
 
         for anchor in &self.anchors {
+            if let Some(want_spk) = only_speaker {
+                if anchor.speaker != want_spk {
+                    continue;
+                }
+            }
             // Не склеиваем фразу саму с собой.
             if anchor.seg_start < seg_end && anchor.seg_end > seg_start {
                 continue;
@@ -826,33 +890,6 @@ impl DramaAnchorPool {
     }
 }
 
-/// Вычислить RMS по активным речевым сэмплам (или по всему сигналу, если тихо).
-fn active_rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let mut sum = 0.0_f64;
-    let mut count = 0usize;
-    for &s in samples {
-        if s.abs() > 0.005 {
-            sum += (s as f64) * (s as f64);
-            count += 1;
-        }
-    }
-    if count >= 64 {
-        return (sum / count as f64).sqrt() as f32;
-    }
-    let full_sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
-    (full_sum / samples.len() as f64).sqrt() as f32
-}
-
-fn read_mono_at_sr(path: &Path, target_sr: u32) -> Result<Vec<f32>, String> {
-    match wavio::read_mono_f32(path) {
-        Ok((samples, sr)) if sr == target_sr && !samples.is_empty() => Ok(samples),
-        _ => wavio::decode_audio_mono_ffmpeg_sr(path, target_sr).map(|(s, _)| s),
-    }
-}
-
 /// Собрать композитный WAV `[anchor] + [pause_ms тишины] + [emo]` на `target_sr`
 /// с мягким выравниванием громкости якоря под `emo` (±6 дБ) и косинусными фейдами.
 pub fn build_composite_emo_ref(
@@ -862,14 +899,14 @@ pub fn build_composite_emo_ref(
     pause_ms: u32,
     target_sr: u32,
 ) -> Result<(), String> {
-    let mut anchor = read_mono_at_sr(anchor_wav, target_sr)?;
-    let mut emo = read_mono_at_sr(emo_wav, target_sr)?;
+    let mut anchor = media::read_mono_at_sr(anchor_wav, target_sr)?;
+    let mut emo = media::read_mono_at_sr(emo_wav, target_sr)?;
     if anchor.is_empty() || emo.is_empty() {
         return Err("composite emo_ref: empty input audio".into());
     }
 
-    let rms_a = active_rms(&anchor);
-    let rms_e = active_rms(&emo);
+    let rms_a = media::active_rms(&anchor);
+    let rms_e = media::active_rms(&emo);
     if rms_a > 1e-4 && rms_e > 1e-4 {
         let mut gain = (rms_e / rms_a).clamp(0.5, 2.0);
         let peak_a = anchor.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
@@ -1127,6 +1164,7 @@ mod tests {
                 DramaAnchor {
                     wav_path: PathBuf::from("female_wrong_label.wav"),
                     ref_text: "Female line".into(),
+                    speaker: "0".into(),
                     seg_start: 10.0,
                     seg_end: 15.0,
                     dur: 5.0,
@@ -1139,6 +1177,7 @@ mod tests {
                 DramaAnchor {
                     wav_path: PathBuf::from("male_true_match.wav"),
                     ref_text: "Clean male anchor".into(),
+                    speaker: "1".into(),
                     seg_start: 20.0,
                     seg_end: 26.0,
                     dur: 6.0,
@@ -1151,6 +1190,7 @@ mod tests {
                 DramaAnchor {
                     wav_path: PathBuf::from("male_current_seg.wav"),
                     ref_text: "Self".into(),
+                    speaker: "0".into(),
                     seg_start: 1.0,
                     seg_end: 3.0,
                     dur: 2.0,
@@ -1244,5 +1284,75 @@ mod tests {
         assert_eq!(merged[merged.len() - 1], 0.0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_drama_anchor_pool_prefers_manual_actor_name() {
+        assert!(!is_manual_actor_name(None));
+        assert!(!is_manual_actor_name(Some("")));
+        assert!(!is_manual_actor_name(Some("0")));
+        assert!(!is_manual_actor_name(Some("12")));
+        assert!(is_manual_actor_name(Some("Иван")));
+        assert!(is_manual_actor_name(Some("Anna")));
+
+        let pool = DramaAnchorPool {
+            anchors: vec![
+                DramaAnchor {
+                    wav_path: PathBuf::from("other_higher_cos.wav"),
+                    ref_text: "Other actor".into(),
+                    speaker: crate::ref_builder::normalize_speaker_key(Some("Пётр")),
+                    seg_start: 10.0,
+                    seg_end: 16.0,
+                    dur: 6.0,
+                    sig: VoiceRefSig {
+                        f0: Some(118.0),
+                        gender: Some(Gender::Male),
+                        embedding: Some(vec![0.90, 0.435, 0.0]),
+                    },
+                },
+                DramaAnchor {
+                    wav_path: PathBuf::from("ivan_anchor.wav"),
+                    ref_text: "Ivan anchor".into(),
+                    speaker: crate::ref_builder::normalize_speaker_key(Some("Иван")),
+                    seg_start: 20.0,
+                    seg_end: 26.0,
+                    dur: 6.0,
+                    sig: VoiceRefSig {
+                        f0: Some(122.0),
+                        gender: Some(Gender::Male),
+                        embedding: Some(vec![0.75, 0.661, 0.0]),
+                    },
+                },
+            ],
+        };
+        let emo_sig = VoiceRefSig {
+            f0: Some(120.0),
+            gender: Some(Gender::Male),
+            embedding: Some(vec![1.0, 0.0, 0.0]),
+        };
+
+        // Для вручную назначенного актёра «Иван» приоритет у его якоря (даже при меньшем cos).
+        match pool.best_match_for_emo_ref_with_speaker(&emo_sig, 1.0, 3.0, 8.0, Some("иван ")) {
+            AnchorMatchResult::Matched { anchor, .. } => {
+                assert_eq!(anchor.wav_path, PathBuf::from("ivan_anchor.wav"));
+            }
+            other => panic!("expected Ivan anchor, got {other:?}"),
+        }
+
+        // Для числового ID авто-диаризации «0» работает глобальный поиск по максимальному cos.
+        match pool.best_match_for_emo_ref_with_speaker(&emo_sig, 1.0, 3.0, 8.0, Some("0")) {
+            AnchorMatchResult::Matched { anchor, .. } => {
+                assert_eq!(anchor.wav_path, PathBuf::from("other_higher_cos.wav"));
+            }
+            other => panic!("expected global anchor, got {other:?}"),
+        }
+
+        // Если у ручного актёра «Сергей» нет своего якоря — откат на глобальный пул.
+        match pool.best_match_for_emo_ref_with_speaker(&emo_sig, 1.0, 3.0, 8.0, Some("Сергей")) {
+            AnchorMatchResult::Matched { anchor, .. } => {
+                assert_eq!(anchor.wav_path, PathBuf::from("other_higher_cos.wav"));
+            }
+            other => panic!("expected fallback anchor, got {other:?}"),
+        }
     }
 }

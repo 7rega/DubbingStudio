@@ -1063,9 +1063,22 @@ pub fn trim(src: &Path, dst: &Path, start: f64, end: f64, sr: u32) -> Result<(),
 /// 2. Сканирует НАЗАД от максимального потолка (target_cap) к минимальному порогу (2.8с),
 ///    находя естественную паузу между словами (тихий участок >= 120мс).
 /// 3. При непрерывной речи использует grace-окно (+0.6с) или точку локального минимума энергии.
+#[cfg(test)]
 pub fn find_smart_ref_bounds(samples: &[f32], sr: u32, target_cap: f64) -> (f64, f64) {
+    find_smart_ref_bounds_with_min(samples, sr, target_cap, 2.8)
+}
+
+/// Как `find_smart_ref_bounds`, но с явной нижней границей `min_dur` (чтобы при высоком `target_cap`,
+/// например 12с, поиск паузы назад не откатывался к 2.8с, если есть пауза ближе к целевой длине).
+pub fn find_smart_ref_bounds_with_min(
+    samples: &[f32],
+    sr: u32,
+    target_cap: f64,
+    min_dur: f64,
+) -> (f64, f64) {
+    let min_dur = min_dur.clamp(0.5, target_cap.max(0.5));
     let total_dur = samples.len() as f64 / sr as f64;
-    if total_dur <= 2.8 {
+    if total_dur <= min_dur {
         return (0.0, total_dur);
     }
 
@@ -1129,7 +1142,7 @@ pub fn find_smart_ref_bounds(samples: &[f32], sr: u32, target_cap: f64) -> (f64,
 
     // 2. Определение границ поиска конца
     let t_max = (t_start + target_cap).min(total_dur);
-    let t_min = (t_start + 2.8).min(t_max);
+    let t_min = (t_start + min_dur).min(t_max);
 
     if t_max <= t_min + 0.1 {
         return (t_start, t_max);
@@ -1229,6 +1242,18 @@ pub fn trim_smart_ref_sr(
     target_cap: f64,
     target_sr: u32,
 ) -> Result<(f64, f64), String> {
+    trim_smart_ref_sr_with_min(src, dst, start_offset, target_cap, 2.8, target_sr)
+}
+
+/// Умная нарезка аудио-референса по паузам с явным нижним порогом `min_dur`.
+pub fn trim_smart_ref_sr_with_min(
+    src: &Path,
+    dst: &Path,
+    start_offset: f64,
+    target_cap: f64,
+    min_dur: f64,
+    target_sr: u32,
+) -> Result<(f64, f64), String> {
     let (samples, sr) = match crate::wavio::read_mono_f32(src) {
         Ok((mono, sr)) if sr == target_sr => (mono, sr),
         _ => crate::wavio::decode_audio_mono_ffmpeg_sr(src, target_sr)
@@ -1242,7 +1267,7 @@ pub fn trim_smart_ref_sr(
         return Err(format!("empty audio after offset {:.2}s in {}", start_offset, src.display()));
     }
 
-    let (rel_start, rel_end) = find_smart_ref_bounds(available, sr, target_cap);
+    let (rel_start, rel_end) = find_smart_ref_bounds_with_min(available, sr, target_cap, min_dur);
     let abs_start = start_offset + rel_start;
     let abs_end = start_offset + rel_end;
 
@@ -1273,6 +1298,169 @@ pub fn trim_smart_ref_sr(
 
     write_pcm16_mono_wav(dst, &slice, sr)?;
     Ok((abs_start, abs_end))
+}
+
+/// Вычислить RMS по активным речевым сэмплам (или по всему сигналу, если тихо).
+pub fn active_rms(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let mut sum = 0.0_f64;
+    let mut count = 0usize;
+    for &s in samples {
+        if s.abs() > 0.005 {
+            sum += (s as f64) * (s as f64);
+            count += 1;
+        }
+    }
+    if count >= 64 {
+        return (sum / count as f64).sqrt() as f32;
+    }
+    let full_sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (full_sum / samples.len() as f64).sqrt() as f32
+}
+
+/// Прочитать mono-сэмплы WAV/аудиофайла на целевой частоте дискретизации `target_sr`.
+pub fn read_mono_at_sr(path: &Path, target_sr: u32) -> Result<Vec<f32>, String> {
+    match crate::wavio::read_mono_f32(path) {
+        Ok((samples, sr)) if sr == target_sr && !samples.is_empty() => Ok(samples),
+        _ => crate::wavio::decode_audio_mono_ffmpeg_sr(path, target_sr).map(|(s, _)| s),
+    }
+}
+
+/// Склеить N фрагментов сэмплов одного спикера на `target_sr`:
+/// - выравнивание активного RMS каждого куска к медиане набора (кламп ±6 дБ, пик ≤ 0.95);
+/// - удаление DC-offset и мягкие косинусные фейды 15 мс;
+/// - вставка чистой паузы `pause_ms` между кусками;
+/// - при `align_16k_frames && target_sr == 16_000` — единое квантование кратно 640 сэмплам (минимум 1.00 с).
+pub fn concat_reference_clips_samples(
+    clips: &mut [Vec<f32>],
+    target_sr: u32,
+    pause_ms: u32,
+    align_16k_frames: bool,
+) -> Result<Vec<f32>, String> {
+    let valid_indices: Vec<usize> = clips
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !c.is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    if valid_indices.is_empty() {
+        return Err("concat_reference_clips: empty input audio".into());
+    }
+
+    // Выравнивание громкости к медиане активного RMS набора (для >= 2 кусков)
+    if valid_indices.len() >= 2 {
+        let mut rms_vals: Vec<f32> = valid_indices
+            .iter()
+            .map(|&i| active_rms(&clips[i]))
+            .filter(|&r| r > 1e-4)
+            .collect();
+        if !rms_vals.is_empty() {
+            rms_vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let target_rms = rms_vals[rms_vals.len() / 2];
+            for &i in &valid_indices {
+                let c = &mut clips[i];
+                let rms = active_rms(c);
+                if rms > 1e-4 {
+                    let mut gain = (target_rms / rms).clamp(0.5, 2.0);
+                    let peak = c.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+                    if peak > 1e-4 && peak * gain > 0.95 {
+                        gain = 0.95 / peak;
+                    }
+                    if (gain - 1.0).abs() > 0.03 {
+                        for s in c.iter_mut() {
+                            *s *= gain;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let gap_samples = ((target_sr as f64) * (pause_ms as f64) / 1000.0).round() as usize;
+    let total_samples: usize = valid_indices.iter().map(|&i| clips[i].len()).sum::<usize>()
+        + gap_samples * valid_indices.len().saturating_sub(1);
+    let mut out = Vec::with_capacity(total_samples);
+
+    for (pos, &i) in valid_indices.iter().enumerate() {
+        let c = &mut clips[i];
+        remove_dc_offset(c);
+        apply_smooth_cosine_fades(c, target_sr, 0.015, 0.015);
+        out.extend_from_slice(c);
+        if pos + 1 < valid_indices.len() {
+            out.resize(out.len() + gap_samples, 0.0);
+        }
+    }
+
+    if align_16k_frames && target_sr == 16_000 {
+        let frame_samples = 640usize;
+        let min_samples = 25 * frame_samples;
+        if out.len() < min_samples {
+            out.resize(min_samples, 0.0);
+        } else {
+            let rem = out.len() % frame_samples;
+            if rem != 0 {
+                out.truncate(out.len() - rem);
+            }
+        }
+    }
+
+    if !out.is_empty() {
+        out[0] = 0.0;
+        if let Some(last) = out.last_mut() {
+            *last = 0.0;
+        }
+    }
+    Ok(out)
+}
+
+/// Склеить N аудиофайлов-фрагментов в один PCM16 mono WAV на `target_sr`.
+pub fn concat_reference_clips_sr(
+    clip_paths: &[PathBuf],
+    out_wav: &Path,
+    target_sr: u32,
+    pause_ms: u32,
+) -> Result<(), String> {
+    let mut clips = Vec::with_capacity(clip_paths.len());
+    for p in clip_paths {
+        clips.push(read_mono_at_sr(p, target_sr)?);
+    }
+    let merged = concat_reference_clips_samples(&mut clips, target_sr, pause_ms, true)?;
+    write_pcm16_mono_wav(out_wav, &merged, target_sr)
+}
+
+/// Вырезать несколько интервалов `spans = [(start, end)]` из предзагруженных mono-сэмплов
+/// (или декодировать из файла `src`) и склеить их в `out_wav` на `target_sr` с паузой `pause_ms`.
+pub fn concat_reference_spans_sr(
+    src: &Path,
+    spans: &[(f64, f64)],
+    out_wav: &Path,
+    target_sr: u32,
+    pause_ms: u32,
+) -> Result<(), String> {
+    if spans.is_empty() {
+        return Err("concat_reference_spans: empty spans".into());
+    }
+    let samples = read_mono_at_sr(src, target_sr)?;
+    let zc_window = ((target_sr as f64) * 0.005).round().max(1.0) as usize;
+    let mut clips = Vec::with_capacity(spans.len());
+    for &(st, en) in spans {
+        if en <= st {
+            continue;
+        }
+        let raw_i0 = ((st.max(0.0) * target_sr as f64).round() as usize).min(samples.len());
+        let raw_i1 = ((en.max(0.0) * target_sr as f64).round() as usize).min(samples.len());
+        let i0 = find_nearest_zero_crossing(&samples, raw_i0, zc_window);
+        let i1 = find_nearest_zero_crossing(&samples, raw_i1, zc_window).min(samples.len());
+        if i1 > i0 + (target_sr as usize / 20) {
+            clips.push(samples[i0..i1].to_vec());
+        } else if raw_i1 > raw_i0 {
+            clips.push(samples[raw_i0..raw_i1].to_vec());
+        }
+    }
+    let merged = concat_reference_clips_samples(&mut clips, target_sr, pause_ms, true)?;
+    write_pcm16_mono_wav(out_wav, &merged, target_sr)
 }
 
 /// Удаляет постоянную составляющую (DC offset) из сэмплов аудиосигнала.
@@ -1755,6 +1943,57 @@ mod pause_squeeze_tests {
             assert!(mean.abs() < 1e-3);
         }
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_smart_ref_bounds_with_min_respects_floor() {
+        let sr = 16_000u32;
+        let mut samples = Vec::new();
+        // 3.5с речи + 0.4с пауза + 6.5с речи (всего 10.4с)
+        for i in 0..(3.5 * sr as f64) as usize {
+            let t = i as f32 / sr as f32;
+            samples.push(0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin());
+        }
+        samples.extend(vec![0.0f32; (0.4 * sr as f64) as usize]);
+        for i in 0..(6.5 * sr as f64) as usize {
+            let t = i as f32 / sr as f32;
+            samples.push(0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin());
+        }
+        // С min_dur = 8.4 при cap = 12.0 конец не должен упасть на раннюю паузу в 3.5с
+        let (_ts, te) = find_smart_ref_bounds_with_min(&samples, sr, 12.0, 8.4);
+        assert!(te >= 8.4, "te={te} should stay >= min_dur 8.4s");
+    }
+
+    #[test]
+    fn test_concat_reference_clips_samples_16k_and_44k() {
+        let sr16 = 16_000u32;
+        let c1: Vec<f32> = (0..(sr16 as usize * 2 + 123))
+            .map(|i| 0.1 * (2.0 * std::f32::consts::PI * 200.0 * i as f32 / sr16 as f32).sin())
+            .collect();
+        let c2: Vec<f32> = (0..(sr16 as usize * 2))
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 240.0 * i as f32 / sr16 as f32).sin())
+            .collect();
+        let mut clips16 = vec![c1, c2];
+        let out16 = concat_reference_clips_samples(&mut clips16, sr16, 250, true).unwrap();
+        assert_eq!(out16.len() % 640, 0);
+        assert_eq!(out16[0], 0.0);
+        assert_eq!(*out16.last().unwrap(), 0.0);
+
+        let sr44 = 44_100u32;
+        let a: Vec<f32> = (0..(sr44 as usize + 17))
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr44 as f32).sin())
+            .collect();
+        let b: Vec<f32> = (0..(sr44 as usize))
+            .map(|i| 0.2 * (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr44 as f32).sin())
+            .collect();
+        let expected_gap = ((sr44 as f64) * 0.25).round() as usize;
+        let expected_len = a.len() + expected_gap + b.len();
+        let mut clips44 = vec![a, b];
+        let out44 = concat_reference_clips_samples(&mut clips44, sr44, 250, true).unwrap();
+        assert_eq!(out44.len(), expected_len);
+        assert_eq!(out44[0], 0.0);
+        assert_eq!(*out44.last().unwrap(), 0.0);
+        assert_eq!(out44[sr44 as usize + 17 + expected_gap / 2], 0.0);
     }
 
     #[test]

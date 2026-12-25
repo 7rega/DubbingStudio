@@ -1182,7 +1182,13 @@ fn maybe_build_composite_emo_ref(
         return (emo_wav, emo_text);
     };
     let emo_sig = vqc.signature_for(&emo_wav);
-    match anchor_pool.best_match_for_emo_ref(&emo_sig, s.start, s.end, max_anchor_dur) {
+    match anchor_pool.best_match_for_emo_ref_with_speaker(
+        &emo_sig,
+        s.start,
+        s.end,
+        max_anchor_dur,
+        s.speaker.as_deref(),
+    ) {
         crate::voice_qc::AnchorMatchResult::Matched { anchor, cos } => {
             let comp_text = if drama_audio_only {
                 None
@@ -1486,9 +1492,6 @@ fn build_dub(
     let cached_voc = stems.join("vocals.wav");
     let cached_inst = stems.join("instrumental.wav");
 
-    let _needs_clone = proj.audio.voice.mode == "clone"
-        || proj.audio.voice.mode == "autocast"
-        || proj.audio.voice.name.as_deref().unwrap_or("").split(',').any(|s| s.trim() == crate::voice_slots::CLONE_SLOT);
     let want_inst = keep_music && !voiceover;
     let needs_clean_vocals = true; // ВСЕГДА пытаемся получить чистый вокал для референса (TTS/клонирование работает лучше)
     let mut did_sep = false;
@@ -1576,7 +1579,26 @@ fn build_dub(
     // не строим, его identity-реф добавляется ниже из вокала (spk_refs). Существующие CSV без "-"
     // ведут себя как раньше.
     let smart_ref_on = crate::models::smart_ref_trim_enabled(&paths.models_root);
+    let cloud_tts_on = crate::models::openrouter_stage_on(&paths.models_root, "tts");
+    let qc_voice_on = crate::models::qc_voice_enabled(&paths.models_root);
+    let qc_voice_timbre_on = qc_voice_on && crate::models::qc_voice_timbre_enabled(&paths.models_root);
+    let pack_source_sig = |src: &Path| -> String {
+        let meta = std::fs::metadata(src).ok();
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let mtime = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        format!(
+            "{}|{len}|{mtime}|{:.2}|{ref_sr}|{smart_ref_on}",
+            src.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            paths.ref_secs
+        )
+    };
     let mut clone_slot_spks: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut pack_sigs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
     let cast_dir = paths.voices_dir.join("cast");
     let pack_refs: std::collections::BTreeMap<String, PathBuf> = if dirty_count > 0 && proj.audio.voice.mode == "autocast" {
         // Режим «Авто-кастинг»: строгий поиск файлов голосов в voices/cast/<speaker>.wav|mp3
@@ -1604,6 +1626,7 @@ fn build_dub(
             let key = spk.trim().to_lowercase();
             if let Some(src) = cast_files.get(&key) {
                 let out = wd.join(format!("ref_cast_{i}.wav"));
+                let sig = pack_source_sig(src);
                 let trimmed = if smart_ref_on {
                     media::trim_smart_ref_sr(src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                 } else {
@@ -1615,6 +1638,12 @@ fn build_dub(
                     } else if !is_drama3 {
                         let _ = media::align_wav_to_codec_frames(&out);
                     }
+                    let meta_path = out.with_extension("meta");
+                    if std::fs::read_to_string(&meta_path).ok().as_deref() != Some(sig.as_str()) {
+                        let _ = std::fs::remove_file(out.with_extension("txt"));
+                        let _ = std::fs::write(&meta_path, &sig);
+                    }
+                    pack_sigs.insert(spk.clone(), sig);
                     map.insert(spk.clone(), out);
                 } else {
                     clone_slot_spks.insert(spk.clone());
@@ -1648,6 +1677,7 @@ fn build_dub(
                 let src = crate::voice_library::find_voice_file(&paths.voices_dir, nm);
                 if let Some(src) = src {
                     let out = wd.join(format!("ref_pack_{i}.wav"));
+                    let sig = pack_source_sig(&src);
                     // реф КАПИТСЯ до paths.ref_secs (дефолт 12с; на слабой RAM юзер уменьшает в настройках —
                     // длинный реф раздувает prefill-граф Higgs -> OOM на 32ГБ).
                     let trimmed = if smart_ref_on {
@@ -1661,6 +1691,12 @@ fn build_dub(
                         } else if !is_drama3 {
                             let _ = media::align_wav_to_codec_frames(&out);
                         }
+                        let meta_path = out.with_extension("meta");
+                        if std::fs::read_to_string(&meta_path).ok().as_deref() != Some(sig.as_str()) {
+                            let _ = std::fs::remove_file(out.with_extension("txt"));
+                            let _ = std::fs::write(&meta_path, &sig);
+                        }
+                        pack_sigs.insert(spk.clone(), sig);
                         map.insert(spk.clone(), out);
                     }
                 }
@@ -1671,13 +1707,25 @@ fn build_dub(
         std::collections::BTreeMap::new()
     };
     let use_pack = !pack_refs.is_empty();
-    // ref_texts: расшифровка реф-клипа НА СПИКЕРА (Higgs клонирует качественнее с ref_text). Клон-режим —
-    // src_text выбранного сегмента; пак-режим — АВТОТРАНСКРИПЦИЯ 12с-клипа (как Higgs build_speaker_reference;
-    // пак-.txt = полный 3-мин транскрипт, к 12с не подходит). ASR best-effort: сбой -> None (не хуже прежнего).
+    let sel = crate::models::load_selection(&paths.models_root);
+    let emo_ref_on = sel
+        .get("emo_ref_on")
+        .and_then(|v| v.as_str())
+        .map(|v| v != "0")
+        .unwrap_or(true);
+    let emo_ref_clean = emo_ref_on
+        && sel
+            .get("emo_ref_clean")
+            .and_then(|v| v.as_str())
+            .map(|v| v == "1")
+            .unwrap_or(false);
+    let emo_ref_composite_on = is_drama3
+        && emo_ref_on
+        && !use_pack
+        && crate::models::emo_ref_composite_enabled(&paths.models_root);
+    let emo_enabled = emo_ref_on;
+    // ref_texts: расшифровка реф-клипа НА СПИКЕРА (Higgs клонирует качественнее с ref_text).
     // Определяем сегменты, которым РЕАЛЬНО требуется клон-референс из оригинального вокала:
-    // Сегмент НЕ требует клон-реф из вокала, если:
-    // 1) У него задан индивидуальный голос seg.voice (из библиотеки voices/ или voices/cast/)
-    // 2) ИЛИ его спикер найден в pack_refs (из папки cast/ или пака)
     let segs_needing_vocal_clone: Vec<(usize, &dub_core::Segment)> = segs
         .iter()
         .filter(|(_, s)| {
@@ -1690,53 +1738,51 @@ fn build_dub(
         .cloned()
         .collect();
 
+    let mut voice_qc: Option<crate::voice_qc::VoiceQc> = None;
     let (spk_refs, mut ref_texts, alt_refs) = if dirty_count == 0 || segs_needing_vocal_clone.is_empty() {
         (std::collections::BTreeMap::new(), std::collections::BTreeMap::new(), std::collections::BTreeMap::new())
     } else {
         let needed_speakers: Vec<String> = segs_needing_vocal_clone
             .iter()
-            .map(|(_, s)| s.speaker.clone().unwrap_or_else(|| "0".into()))
+            .map(|(_, s)| crate::ref_builder::normalize_speaker_key(s.speaker.as_deref()))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
 
-        let ((mut cached_refs, mut cached_texts, mut cached_alts), mut missing_speakers) =
-            load_cached_speaker_refs(wd, &needed_speakers);
-
-        if is_drama3 {
-            let stale: Vec<String> = cached_refs
-                .iter()
-                .filter_map(|(spk, p)| match crate::wavio::read_mono_f32(p) {
-                    Ok((_, sr)) if sr == 44_100 => None,
-                    _ => Some(spk.clone()),
-                })
-                .collect();
-            for spk in stale {
-                cached_refs.remove(&spk);
-                cached_texts.remove(&spk);
-                cached_alts.remove(&spk);
-                if !missing_speakers.contains(&spk) {
-                    missing_speakers.push(spk);
-                }
-            }
-        }
+        let ((mut cached_refs, mut cached_texts, mut cached_alts), missing_speakers) =
+            crate::ref_builder::load_cached_speaker_refs_verified(
+                wd,
+                &needed_speakers,
+                &proj.segments,
+                paths.ref_secs,
+                ref_sr,
+                smart_ref_on,
+            );
 
         if missing_speakers.is_empty() {
             emit(progress, "tts", "Референсы голосов спикеров загружены из кэша (ASR-сверка пропущена)");
             (cached_refs, cached_texts, cached_alts)
         } else {
-            // Скоринг кандидатов + REF-QC ТОЛЬКО для спикеров, у которых нет готового кэша
-            let segs_for_missing: Vec<(usize, &dub_core::Segment)> = segs_needing_vocal_clone
-                .iter()
-                .filter(|(_, s)| {
-                    let spk = s.speaker.as_deref().unwrap_or("0");
-                    missing_speakers.iter().any(|m| m == spk)
-                })
-                .cloned()
-                .collect();
+            // Загружаем WeSpeaker заранее (если ещё не загружен), чтобы переиспользовать его и в сборке рефов, и в Voice QC.
+            if !cloud_tts_on && voice_qc.is_none() {
+                let mut qc = crate::voice_qc::VoiceQc::load(&paths.models_root);
+                qc.set_check_timbre(qc_voice_timbre_on);
+                voice_qc = Some(qc);
+            }
             let mut asr = crate::models::build_engine(&paths.asr);
-            let (new_refs, new_texts, new_alts) =
-                build_speaker_refs(&segs_for_missing, &vocals_ref, ref_sr, wd, paths.ref_secs, smart_ref_on, asr.as_mut(), progress)?;
+            // Передаём полный список proj.segments, чтобы проверка оверлапов и добор фраз видели ВСЕХ спикеров!
+            let (new_refs, new_texts, new_alts) = crate::ref_builder::build_speaker_refs(
+                &missing_speakers,
+                &proj.segments,
+                &vocals_ref,
+                ref_sr,
+                wd,
+                paths.ref_secs,
+                smart_ref_on,
+                asr.as_mut(),
+                voice_qc.as_mut(),
+                progress,
+            )?;
             for (k, v) in new_refs {
                 cached_refs.insert(k, v);
             }
@@ -1752,15 +1798,22 @@ fn build_dub(
     if dirty_count > 0 && use_pack {
         let mut needs_asr = false;
         for (spk, refp) in &pack_refs {
-            if ref_texts.contains_key(spk) {
+            let norm_key = crate::ref_builder::normalize_speaker_key(Some(spk));
+            if ref_texts.contains_key(spk) || ref_texts.contains_key(&norm_key) {
                 continue;
             }
             let txt_path = refp.with_extension("txt");
-            if let Ok(cached) = std::fs::read_to_string(&txt_path) {
-                let t = cached.trim();
-                if !t.is_empty() {
-                    ref_texts.insert(spk.clone(), t.to_string());
-                    continue;
+            let meta_ok = pack_sigs
+                .get(spk)
+                .map(|sig| std::fs::read_to_string(refp.with_extension("meta")).ok().as_deref() == Some(sig.as_str()))
+                .unwrap_or(false);
+            if meta_ok {
+                if let Ok(cached) = std::fs::read_to_string(&txt_path) {
+                    let t = cached.trim();
+                    if !t.is_empty() {
+                        ref_texts.insert(spk.clone(), t.to_string());
+                        continue;
+                    }
                 }
             }
             needs_asr = true;
@@ -1781,31 +1834,32 @@ fn build_dub(
         .unwrap_or_else(|| wd.join("ref.wav"));
     let ref_of = |s: &dub_core::Segment| -> PathBuf {
         let key = s.speaker.as_deref().unwrap_or("0");
+        let norm_key = crate::ref_builder::normalize_speaker_key(s.speaker.as_deref());
         if use_pack {
             // клон-слот "-" (#114): спикер вне pack_refs берёт свой identity-реф из вокала (spk_refs).
             return pack_refs
                 .get(key)
-                .or_else(|| spk_refs.get(key))
+                .or_else(|| spk_refs.get(&norm_key))
                 .cloned()
                 .unwrap_or_else(|| first_ref.clone());
         }
-        s.speaker
-            .as_deref()
-            .and_then(|k| spk_refs.get(k))
+        spk_refs
+            .get(&norm_key)
             .cloned()
             .unwrap_or_else(|| first_ref.clone())
     };
     let reftext_of = |s: &dub_core::Segment| -> Option<String> {
         let key = s.speaker.as_deref().unwrap_or("0");
-        if let Some(t) = ref_texts.get(key) {
+        let norm_key = crate::ref_builder::normalize_speaker_key(s.speaker.as_deref());
+        if let Some(t) = ref_texts.get(key).or_else(|| ref_texts.get(&norm_key)) {
             return Some(t.clone());
         }
         // у спикера есть СВОЁ реф-аудио, но текста нет -> None (чужой текст к чужому аудио хуже, чем без
         // текста). Спикер без своего аудио (fit -> first_ref) берёт текст первого спикера (совпадает с ним).
         let has_own = if use_pack {
-            pack_refs.contains_key(key) || spk_refs.contains_key(key) // клон-слот "-" тоже «своё» аудио
+            pack_refs.contains_key(key) || spk_refs.contains_key(&norm_key) // клон-слот "-" тоже «своё» аудио
         } else {
-            spk_refs.contains_key(key)
+            spk_refs.contains_key(&norm_key)
         };
         if has_own {
             None
@@ -1818,27 +1872,7 @@ fn build_dub(
     // клон наследует крик/шёпот/плач оригинала В ЭТОТ момент, если реф взять из САМОГО сегмента, а не из
     // одного ровного identity-клипа на весь фильм. Гейт: (1) clone-режим (пак — фикс-голос юзера, эмоцию
     // источника не переносим); (2) реплика ЧИСТАЯ (нет оверлапа чужого спикера -> в реф не попадёт чужой
-    // голос); (3) длина ≥REF_MIN_AFTER_TRIM (Higgs нужен минимум тембра). Иначе -> стабильный identity-реф
-    // спикера (ref_of). Файл — свой на сегмент (по id), не конфликтует с seg_*.wav дубляжа. ref_text для
-    // эмоц-рефа = src_text ЭТОГО же сегмента (совпадает с аудио по построению, перетранскрипция не нужна).
-    // Порт коротких/1-спикер путей неизменен: при паке и на грязных/коротких репликах ведём себя как раньше.
-    let sel = crate::models::load_selection(&paths.models_root);
-    let emo_ref_on = sel
-        .get("emo_ref_on")
-        .and_then(|v| v.as_str())
-        .map(|v| v != "0")
-        .unwrap_or(true);
-    let emo_ref_clean = emo_ref_on
-        && sel
-            .get("emo_ref_clean")
-            .and_then(|v| v.as_str())
-            .map(|v| v == "1")
-            .unwrap_or(false);
-    let emo_ref_composite_on = is_drama3
-        && emo_ref_on
-        && !use_pack
-        && crate::models::emo_ref_composite_enabled(&paths.models_root);
-    let emo_enabled = emo_ref_on;
+    // голос); (3) длина ≥1.0с (или ≥0.5с в smart word-trim). Иначе -> стабильный identity-реф спикера (ref_of).
     let emo_ref_of = |s: &dub_core::Segment, sid: &str| -> Option<(PathBuf, Option<String>, f64)> {
         if !emo_enabled || dirty_count == 0 {
             return None;
@@ -1910,7 +1944,6 @@ fn build_dub(
     // 4) TTS каждый сегмент через Higgs или Drama 3.
     // Облачный TTS (OpenRouter) вместо локального: тяжёлую DLL + модель НЕ грузим вовсе — в этом и
     // смысл (снять самую тяжёлую часть). engine=None; синтез идёт по облачной ветке ниже.
-    let cloud_tts_on = crate::models::openrouter_stage_on(&paths.models_root, "tts");
     let is_audiocpp_tts = paths.tts_engine == "higgs"
         && paths.higgs_execution == "server"
         && paths.higgs_quant != "q6_k"
@@ -2297,27 +2330,29 @@ fn build_dub(
     let mut synth_counter = 0usize;
     let mut engine_dead = false; // движок завис в DLL (ENGINE_STUCK) — больше не трогаем, остаток на оригинале
     let mut custom_ref_cache: std::collections::HashMap<String, (PathBuf, Option<String>)> = std::collections::HashMap::new();
-    let qc_voice_on = crate::models::qc_voice_enabled(&paths.models_root);
-    let qc_voice_timbre_on = qc_voice_on && crate::models::qc_voice_timbre_enabled(&paths.models_root);
-    let mut voice_qc: Option<crate::voice_qc::VoiceQc> = if dirty_count > 0 && !cloud_tts_on && (qc_voice_on || emo_ref_composite_on) {
-        let mut qc = crate::voice_qc::VoiceQc::load(&paths.models_root);
-        qc.set_check_timbre(qc_voice_timbre_on);
-        if qc_voice_on {
-            if qc_voice_timbre_on && qc.has_embedder() {
-                emit(progress, "tts", "Voice QC: активна проверка тембра (WeSpeaker) и пола (F0)");
-            } else {
-                emit(progress, "tts", "Voice QC: активна проверка пола (F0)");
-            }
-        } else {
-            emit(progress, "tts", "Voice QC: отключён в настройках");
+    if dirty_count > 0 && !cloud_tts_on && (qc_voice_on || emo_ref_composite_on) {
+        if voice_qc.is_none() {
+            let mut qc = crate::voice_qc::VoiceQc::load(&paths.models_root);
+            qc.set_check_timbre(qc_voice_timbre_on);
+            voice_qc = Some(qc);
         }
-        Some(qc)
+        if let Some(ref qc) = voice_qc {
+            if qc_voice_on {
+                if qc_voice_timbre_on && qc.has_embedder() {
+                    emit(progress, "tts", "Voice QC: активна проверка тембра (WeSpeaker) и пола (F0)");
+                } else {
+                    emit(progress, "tts", "Voice QC: активна проверка пола (F0)");
+                }
+            } else {
+                emit(progress, "tts", "Voice QC: отключён в настройках");
+            }
+        }
     } else {
+        voice_qc = None;
         if dirty_count > 0 && !cloud_tts_on {
             emit(progress, "tts", "Voice QC: отключён в настройках");
         }
-        None
-    };
+    }
     let drama_anchor_pool = if emo_ref_composite_on && dirty_count > 0 && !cloud_tts_on {
         if let Some(ref mut vqc) = voice_qc {
             let pool = crate::voice_qc::DramaAnchorPool::build(
@@ -2612,7 +2647,7 @@ fn build_dub(
             // битово идентичны → тот же гул → жёсткий abort. Поэтому на ПОВТОРНОЙ попытке бампаем
             // temperature (0.9→1.2) — выше рандом сэмплинга → выход из вырожденного гула; seed добавляем
             // бонусом. Первая попытка — пустой opts = дефолт движка (питон-паритет).
-            let spk_key = s.speaker.clone().unwrap_or_else(|| "0".into());
+            let spk_key = crate::ref_builder::normalize_speaker_key(s.speaker.as_deref());
             let seg_alt: Option<(PathBuf, Option<String>)> = if has_custom_ref {
                 None
             } else {
@@ -3099,7 +3134,9 @@ fn build_dub(
                 let alt = if has_custom_voice {
                     None
                 } else {
-                    alt_refs.get(spk).cloned()
+                    alt_refs
+                        .get(&crate::ref_builder::normalize_speaker_key(Some(spk)))
+                        .cloned()
                 };
                 let tgt_chars = count_speech_chars(tgtq);
                 // до 3 свежих попыток (низкая temperature + для Drama 3 пониженный top_p):
@@ -3529,34 +3566,8 @@ fn build_dub(
     }
 }
 
-/// Референс клона на КАЖДОГО спикера: {speaker -> ref_spk{N}.wav}.
-/// Порт voices.resolve clone-ветки, УЛУЧШЕННЫЙ (BORROWINGS #2): вместо «абсолютно длиннейшей реплики»
-/// (часто крик/оверлап/шумная первая) выбираем СТАБИЛЬНЫЙ identity-реф — чистая реплика 7-12с, ±1с
-/// внутренняя обрезка полей, дроп шумной первой реплики у говорливого спикера. Это фолбэк-реф спикера,
-/// поверх которого работает per-segment эмоц-реф (emo_ref_of). Спикер None -> ключ "0" (моно-ролик).
-type SpkRefs = (
-    std::collections::BTreeMap<String, PathBuf>,
-    std::collections::BTreeMap<String, String>,
-    // альт-рефы (ступени 4-5 лестницы): {спикер -> (wav, ref_text)} — из того же скоринга/REF-QC.
-    std::collections::BTreeMap<String, (PathBuf, Option<String>)>,
-);
-
-/// Идеальная длина identity-рефа спикера: 7-12с — модель клонирует стабильнее, чем на очень коротком
-/// (мало тембра) или очень длинном (крик/оверлап, раздувает prefill-граф Higgs). Верх капится ref_secs.
-const REF_IDEAL_LO: f64 = 7.0;
+/// Верхний предел длины реф-клипа клона голоса (сек), поверх которого капится `ref_secs`.
 const REF_IDEAL_HI: f64 = 12.0;
-/// ±1с внутренняя обрезка полей реф-клипа: края реплики часто с придыханием/захватом соседней речи.
-/// Применяем только если после обрезки остаётся достаточно (≥ ~2.5с) — иначе берём клип как есть.
-const REF_EDGE_TRIM: f64 = 1.0;
-const REF_MIN_AFTER_TRIM: f64 = 2.5;
-/// Порог «говорливого» спикера: при >4 репликах ПЕРВАЯ (часто шумный вход/бэкграунд) исключается из
-/// кандидатов. У немногословного спикера первую не трогаем — иначе можно остаться без рефа.
-const REF_DROP_FIRST_ABOVE: usize = 4;
-/// Гейт подсистемы voice-ref+эмоция (#81/#88). При false рендер идёт СТАРЫМ путём (identity-реф =
-/// длиннейшая реплика спикера, без per-segment эмоц-рефа) = питон-паритет. Ревью-рой подтвердил 5
-/// паритет-брешей при live-включении без гейта → держим OFF до E2E-валидации на реальном длинном
-/// контенте + probe DLL (temperature/seed). Включить = сменить на true после валидации.
-const EMO_VOICE_REF: bool = false;
 
 /// Реплика спикера «чистая», если НЕ перекрывается по времени репликой ДРУГОГО спикера (BORROWINGS #2
 /// `_adjacent_to_other_speaker`): пересечение = захват чужого голоса в реф -> грязный тембр/эмоция.
@@ -3566,351 +3577,6 @@ fn seg_is_clean(s: &dub_core::Segment, spk: &str, all: &[(usize, &dub_core::Segm
         let ospk = o.speaker.clone().unwrap_or_else(|| "0".into());
         ospk != spk && o.start < s.end && o.end > s.start
     })
-}
-
-/// Выбранное окно identity-рефа спикера (координаты vocals16, с ±1с обрезкой и капом ref_secs).
-struct RefWindow {
-    start: f64,
-    end: f64,
-    /// src_text выбранной реплики.
-    src_text: String,
-    /// true = окно = вся реплика (нет ни ±1с обрезки, ни капа) -> src_text совпадает с аудио.
-    exact_cover: bool,
-}
-
-/// Выбрать окно identity-рефа спикера из его реплик по BORROWINGS #2. None — у спикера нет реплик.
-fn pick_ref_window(
-    spk: &str,
-    segs: &[(usize, &dub_core::Segment)],
-    ref_secs: f64,
-) -> Option<RefWindow> {
-    // реплики спикера в порядке транскрипта (для дропа первой).
-    let mine: Vec<&dub_core::Segment> = segs
-        .iter()
-        .filter(|(_, s)| s.speaker.clone().unwrap_or_else(|| "0".into()) == spk)
-        .map(|(_, s)| *s)
-        .collect();
-    if mine.is_empty() {
-        return None;
-    }
-    // дроп шумной первой реплики у говорливого спикера (но всегда оставляем хоть одного кандидата).
-    let pool: Vec<&dub_core::Segment> = if mine.len() > REF_DROP_FIRST_ABOVE {
-        mine[1..].to_vec()
-    } else {
-        mine.clone()
-    };
-    // «полезность» кандидата (BORROWINGS #2 — НЕ «абсолютно длиннейшая», она часто крик/оверлап):
-    //   1) чистота (нет оверлапа чужого спикера) — важнее всего;
-    //   2) попадание В идеальную полосу 7-12с — предпочесть спокойный клип нужной длины;
-    //   3) внутри полосы — длиннее лучше; ВНЕ полосы (все короче 7с) — тоже длиннее (максимум тембра),
-    //      но такой кандидат всегда проигрывает любому in-band.
-    // Ключ сортировки строим так, чтобы max_by брал лучший: (clean, in_band, dur_key).
-    let score = |s: &dub_core::Segment| -> (bool, bool, f64) {
-        let dur = (s.end - s.start).max(0.0);
-        let clean = seg_is_clean(s, spk, segs);
-        let in_band = dur >= REF_IDEAL_LO && dur <= REF_IDEAL_HI;
-        // в полосе — ближе к верху полосы (больше тембра, но без «крик/оверлап» сверхдлинных); вне
-        // полосы — просто длиннее. Отрицательное расстояние до REF_IDEAL_HI даёт «ближе к 12с = лучше».
-        let dur_key = if in_band { -(REF_IDEAL_HI - dur) } else { dur };
-        (clean, in_band, dur_key)
-    };
-    let best = pool
-        .iter()
-        .copied()
-        .max_by(|a, b| {
-            let (ca, ia, da) = score(a);
-            let (cb, ib, db) = score(b);
-            (ca, ia)
-                .cmp(&(cb, ib))
-                .then(da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal))
-        })?;
-    // окно = отрезок реплики. Идеал: до REF_IDEAL_HI (капается ref_secs), с ±1с обрезкой полей когда
-    // после неё остаётся ≥REF_MIN_AFTER_TRIM. Короткую реплику берём целиком (парити коротких).
-    let cap = ref_secs.min(REF_IDEAL_HI).max(REF_MIN_AFTER_TRIM);
-    let dur = (best.end - best.start).max(0.0);
-    let (mut a, mut b) = (best.start, best.end);
-    let mut trimmed = false;
-    if dur - 2.0 * REF_EDGE_TRIM >= REF_MIN_AFTER_TRIM {
-        a += REF_EDGE_TRIM;
-        b -= REF_EDGE_TRIM;
-        trimmed = true;
-    }
-    // кап длины сверху (не раздувать prefill-граф Higgs), обрезаем хвост.
-    let mut capped = false;
-    if b - a > cap {
-        b = a + cap;
-        capped = true;
-    }
-    Some(RefWindow {
-        start: a,
-        end: b,
-        src_text: best.src_text.trim().to_string(),
-        exact_cover: !trimmed && !capped,
-    })
-}
-
-/// Безопасный ASCII-тег для имени спикера в именах файлов референсов.
-/// Защищает C++ движок (Higgs/audiocpp_engine.dll) под Windows от падений при кириллице в путях.
-fn safe_spk_tag(spk: &str) -> String {
-    if spk.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') && !spk.is_empty() {
-        spk.to_string()
-    } else {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        spk.hash(&mut hasher);
-        format!("u{:012x}", hasher.finish())
-    }
-}
-
-/// Загрузить закэшированные референсы спикеров из каталога проекта (ref_spk{stag}.wav + ref_spk{stag}.txt).
-/// Возвращает ((refs, texts, alts), missing_speakers).
-pub(crate) fn load_cached_speaker_refs(
-    wd: &Path,
-    speakers: &[String],
-) -> (SpkRefs, Vec<String>) {
-    let mut refs: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
-    let mut texts: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    let mut alts: std::collections::BTreeMap<String, (PathBuf, Option<String>)> =
-        std::collections::BTreeMap::new();
-    let mut missing = Vec::new();
-
-    for spk in speakers {
-        let stag = safe_spk_tag(spk);
-        let ref_wav = wd.join(format!("ref_spk{stag}.wav"));
-        let ref_txt = wd.join(format!("ref_spk{stag}.txt"));
-
-        let wav_valid = ref_wav.is_file() && ref_wav.metadata().map(|m| m.len() > 0).unwrap_or(false);
-        let txt_valid = ref_txt.is_file();
-
-        if wav_valid && txt_valid {
-            let t = std::fs::read_to_string(&ref_txt).unwrap_or_default().trim().to_string();
-            refs.insert(spk.clone(), ref_wav);
-            if !t.is_empty() {
-                texts.insert(spk.clone(), t);
-            }
-
-            let alt_wav = wd.join(format!("ref_alt_spk{stag}.wav"));
-            if alt_wav.is_file() && alt_wav.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-                let alt_txt = wd.join(format!("ref_alt_spk{stag}.txt"));
-                let at = std::fs::read_to_string(&alt_txt).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                alts.insert(spk.clone(), (alt_wav, at));
-            }
-        } else {
-            missing.push(spk.clone());
-        }
-    }
-
-    ((refs, texts, alts), missing)
-}
-
-fn build_speaker_refs(
-    segs: &[(usize, &dub_core::Segment)],
-    vocals_src: &Path,
-    ref_sr: u32,
-    wd: &Path,
-    ref_secs: f64,
-    smart_ref_on: bool,
-    asr: &mut dyn dub_asr::AsrEngine,
-    progress: &Progress,
-) -> Result<SpkRefs, String> {
-    let mut refs: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
-    let mut texts: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    let mut alts: std::collections::BTreeMap<String, (PathBuf, Option<String>)> =
-        std::collections::BTreeMap::new();
-    let mut speakers: Vec<String> =
-        segs.iter().map(|(_, s)| s.speaker.clone().unwrap_or_else(|| "0".into())).collect();
-    speakers.sort();
-    speakers.dedup();
-    if EMO_VOICE_REF {
-        // НОВЫЙ выбор (#81): окно 7-12с, ±1с обрезка, дроп первой реплики. ТОЛЬКО под флагом.
-        for spk in speakers {
-            let Some(pick) = pick_ref_window(&spk, segs, ref_secs) else { continue };
-            let stag = safe_spk_tag(&spk);
-            let ref_wav = wd.join(format!("ref_spk{stag}.wav"));
-            media::trim(vocals_src, &ref_wav, pick.start, pick.end.max(pick.start + 0.05), ref_sr)?;
-            refs.insert(spk.clone(), ref_wav);
-            let t = if pick.exact_cover && !pick.src_text.is_empty() {
-                pick.src_text
-            } else {
-                String::new()
-            };
-            let _ = std::fs::write(wd.join(format!("ref_spk{stag}.txt")), &t);
-            if !t.is_empty() {
-                texts.insert(spk, t);
-            }
-        }
-        return Ok((refs, texts, alts));
-    }
-
-    // Скоринг кандидата в identity-рефы: ПЛОТНОСТЬ РЕЧИ (симв/с из готового транскрипта) ×
-    // близость к Higgs-оптимуму 5-9с. REF-QC-факт (прогон 2026-07-17): «длиннейшая реплика»
-    // выбирала мусор — 9.7с крика с одним «No!», хоровой выкрик интро, клип, где ASR слышит
-    // тишину; клоны от таких рефов выли «Ааааа» вместо коротких фраз. Нормальная речь ~12-16
-    // симв/с, крик/вой/шум — единицы.
-    let cps = |s: &dub_core::Segment| -> f64 {
-        s.src_text.trim().chars().count() as f64 / (s.end - s.start).max(0.1)
-    };
-    let score = |s: &dub_core::Segment| -> f64 {
-        let dur = s.end - s.start;
-        let cps_score = (1.0 - (cps(s) - 14.0).abs() / 14.0).clamp(0.0, 1.0);
-        let dur_score = if (5.0..=9.0).contains(&dur) {
-            1.0
-        } else if dur < 5.0 {
-            0.5 + (dur - 2.5) / 5.0
-        } else {
-            1.0 - (dur - 9.0) / 6.0
-        };
-        cps_score * dur_score.clamp(0.3, 1.0)
-    };
-    // Топ-3 кандидата на спикера + ОДНА пакетная транскрипция всех кандидатов (Whisper = один
-    // сабпроцесс на список; Parakeet in-process и так быстр).
-    let mut cand_map: std::collections::BTreeMap<String, Vec<&dub_core::Segment>> = Default::default();
-    let mut batch: Vec<PathBuf> = Vec::new();
-    let mut batch_pos: std::collections::BTreeMap<String, usize> = Default::default();
-    for spk in &speakers {
-        let mine: Vec<&dub_core::Segment> = segs
-            .iter()
-            .filter(|(_, s)| s.speaker.clone().unwrap_or_else(|| "0".into()) == *spk)
-            .map(|(_, s)| *s)
-            .collect();
-        let mut good: Vec<&dub_core::Segment> = mine
-            .iter()
-            .copied()
-            .filter(|s| {
-                let d = s.end - s.start;
-                (2.5..=ref_secs + 0.05).contains(&d) && cps(s) >= 6.0
-            })
-            .collect();
-        good.sort_by(|a, b| score(b).partial_cmp(&score(a)).unwrap_or(std::cmp::Ordering::Equal));
-        good.truncate(3);
-        if good.is_empty() {
-            // Фолбэк (мало данных у спикера): длиннейшая влезающая, затем длиннейшая вообще.
-            let by_dur = |a: &&dub_core::Segment, b: &&dub_core::Segment| {
-                (a.end - a.start).partial_cmp(&(b.end - b.start)).unwrap_or(std::cmp::Ordering::Equal)
-            };
-            let fitting = mine
-                .iter()
-                .copied()
-                .filter(|s| (2.5..=ref_secs + 0.05).contains(&(s.end - s.start)))
-                .max_by(by_dur);
-            if let Some(c) = fitting.or_else(|| mine.iter().copied().max_by(by_dur)) {
-                good.push(c);
-            }
-        }
-        batch_pos.insert(spk.clone(), batch.len());
-        let stag = safe_spk_tag(spk);
-        for (i, c) in good.iter().enumerate() {
-            let p = wd.join(format!("ref_cand_spk{stag}_{i}.wav"));
-            let trimmed = if smart_ref_on && (c.end - c.start > ref_secs + 0.1) {
-                media::trim_smart_ref_sr(vocals_src, &p, c.start, ref_secs, ref_sr).is_ok()
-            } else {
-                false
-            };
-            if !trimmed {
-                media::trim(vocals_src, &p, c.start, c.end.min(c.start + ref_secs), ref_sr)?;
-            }
-            if smart_ref_on {
-                let _ = media::clean_and_align_reference_wav_sr(&p, ref_sr);
-            } else if ref_sr == 16_000 {
-                let _ = media::align_wav_to_codec_frames(&p);
-            }
-            batch.push(p);
-        }
-        cand_map.insert(spk.clone(), good);
-    }
-    // REF-QC: транскрипт каждого кандидата сверяем с его src_text — реф обязан ЗВУЧАТЬ как его
-    // текст (кривой реф = кривой ref_text = каскад брака в клоне). Сбой ASR -> None -> кандидат
-    // принимается без сверки (не хуже прежнего поведения).
-    let heard: Vec<Option<String>> = asr.transcribe_many(&batch, "auto");
-    for spk in &speakers {
-        let cands = &cand_map[spk];
-        if cands.is_empty() {
-            continue;
-        }
-        let base = batch_pos[spk];
-        // (кандидат, услышанное, прошёл ли сверку)
-        let verdict: Vec<(usize, Option<&str>, bool)> = cands
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let h = heard.get(base + i).and_then(|o| o.as_deref());
-                let ok = match h {
-                    Some(t) => qc_similarity(&c.src_text, t) >= 0.5,
-                    None => true, // ASR молчит про сбой — доверяем скорингу
-                };
-                (i, h, ok)
-            })
-            .collect();
-        let passed: Vec<&(usize, Option<&str>, bool)> = verdict.iter().filter(|v| v.2).collect();
-        let (main_i, main_heard) = match passed.first() {
-            Some((i, h, _)) => (*i, *h),
-            None => {
-                let h0 = verdict[0].1.unwrap_or("");
-                emit(
-                    progress,
-                    "tts",
-                    &format!("⚠ спикер {spk}: все реф-кандидаты не прошли сверку (слышно: «{}») — беру лучший по скору", h0.chars().take(60).collect::<String>()),
-                );
-                (0, verdict[0].1)
-            }
-        };
-        let main_seg = cands[main_i];
-        let stag = safe_spk_tag(spk);
-        let ref_wav = wd.join(format!("ref_spk{stag}.wav"));
-        std::fs::rename(wd.join(format!("ref_cand_spk{stag}_{main_i}.wav")), &ref_wav)
-            .map_err(|e| format!("реф спикера {spk}: {e}"))?;
-        refs.insert(spk.clone(), ref_wav);
-        // ref_text: прошёл сверку -> УСЛЫШАННОЕ (точно соответствует звуку клипа); иначе src_text.
-        let t = main_heard
-            .filter(|h| !h.trim().is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| main_seg.src_text.trim().to_string());
-        let _ = std::fs::write(wd.join(format!("ref_spk{stag}.txt")), &t);
-        if !t.is_empty() {
-            texts.insert(spk.clone(), t);
-        }
-        // Альт-реф (ступени 4-5 лестницы ретраев): следующий ПРОШЕДШИЙ сверку кандидат; фолбэк —
-        // просто следующий по скору. Спикер с одним кандидатом остаётся без альтернативы.
-        let alt = passed
-            .iter()
-            .find(|(i, _, _)| *i != main_i)
-            .map(|(i, h, _)| (*i, *h))
-            .or_else(|| verdict.iter().find(|(i, _, _)| *i != main_i).map(|(i, h, _)| (*i, *h)));
-        if let Some((ai, ah)) = alt {
-            let alt_wav = wd.join(format!("ref_alt_spk{stag}.wav"));
-            if std::fs::rename(wd.join(format!("ref_cand_spk{stag}_{ai}.wav")), &alt_wav).is_ok() {
-                let at = ah
-                    .filter(|h| !h.trim().is_empty())
-                    .map(str::to_string)
-                    .or_else(|| Some(cands[ai].src_text.trim().to_string()).filter(|s| !s.is_empty()));
-                if let Some(ref text) = at {
-                    let _ = std::fs::write(wd.join(format!("ref_alt_spk{stag}.txt")), text);
-                } else {
-                    let _ = std::fs::remove_file(wd.join(format!("ref_alt_spk{stag}.txt")));
-                }
-                alts.insert(spk.clone(), (alt_wav, at));
-            }
-        } else {
-            let _ = std::fs::remove_file(wd.join(format!("ref_alt_spk{stag}.wav")));
-            let _ = std::fs::remove_file(wd.join(format!("ref_alt_spk{stag}.txt")));
-        }
-        // Прибрать невостребованных кандидатов.
-        for (i, _) in cands.iter().enumerate() {
-            let _ = std::fs::remove_file(wd.join(format!("ref_cand_spk{stag}_{i}.wav")));
-        }
-        emit(
-            progress,
-            "tts",
-            &format!(
-                "реф спикера {spk}: «{}» ({:.1}с, {} кандидата, сверка {})",
-                texts.get(spk).map(|s| s.chars().take(50).collect::<String>()).unwrap_or_default(),
-                main_seg.end - main_seg.start,
-                cands.len(),
-                if passed.is_empty() { "⚠ не пройдена" } else { "ok" }
-            ),
-        );
-    }
-    Ok((refs, texts, alts))
 }
 
 /// Пауза между речевыми блоками, короче которой блоки СЛИВАЮТСЯ (музыку в коротких паузах не поднимаем).
@@ -5039,48 +4705,6 @@ mod tests {
         assert_eq!(drama_effective_ref_text(false, None), ".");
         assert_eq!(drama_effective_ref_text(false, Some("")), ".");
         assert_eq!(drama_effective_ref_text(false, Some("   \t\n  ")), ".");
-    }
-
-    #[test]
-    fn test_speaker_ref_cache_hit_and_miss() {
-        let tmp = std::env::temp_dir().join(format!("test_spk_ref_cache_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        // Спикер 0: создаём валидный кэш (непустой wav + txt)
-        let stag0 = safe_spk_tag("0");
-        let wav0 = tmp.join(format!("ref_spk{stag0}.wav"));
-        let txt0 = tmp.join(format!("ref_spk{stag0}.txt"));
-        std::fs::write(&wav0, b"RIFF....WAVEfmt ....data....").unwrap();
-        std::fs::write(&txt0, "Привет, мир!").unwrap();
-
-        // Альтернативный реф для спикера 0
-        let alt_wav0 = tmp.join(format!("ref_alt_spk{stag0}.wav"));
-        let alt_txt0 = tmp.join(format!("ref_alt_spk{stag0}.txt"));
-        std::fs::write(&alt_wav0, b"RIFF....WAVEfmt ....data....").unwrap();
-        std::fs::write(&alt_txt0, "Запасной вариант").unwrap();
-
-        // Спикер 1: только пустой WAV (невалидный кэш)
-        let stag1 = safe_spk_tag("1");
-        let wav1 = tmp.join(format!("ref_spk{stag1}.wav"));
-        std::fs::write(&wav1, b"").unwrap();
-
-        // Спикер 2: вообще нет файлов
-
-        let needed = vec!["0".to_string(), "1".to_string(), "2".to_string()];
-        let ((refs, texts, alts), missing) = load_cached_speaker_refs(&tmp, &needed);
-
-        // Спикер 0 должен быть в кэше
-        assert_eq!(refs.get("0"), Some(&wav0));
-        assert_eq!(texts.get("0"), Some(&"Привет, мир!".to_string()));
-        assert_eq!(alts.get("0"), Some(&(alt_wav0, Some("Запасной вариант".to_string()))));
-
-        // Спикеры 1 и 2 должны быть в missing
-        assert!(missing.contains(&"1".to_string()));
-        assert!(missing.contains(&"2".to_string()));
-        assert!(!missing.contains(&"0".to_string()));
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
