@@ -281,3 +281,51 @@ export function computeVisibleTimeTicks(
   return ticks;
 }
 
+export type LanePlanSegment = {
+  id: string;
+  start: number;
+  end: number;
+  speaker?: string | null;
+  lane?: number;
+  extra?: Record<string, unknown> | null;
+};
+
+const OVERLAP_EPS_SECS = 0.15;
+
+/**
+ * Mirrors the backend slot planner: sequential speech stays on lane 0 even when speakers alternate;
+ * lane 1 is used only for an explicit lane or a genuine overlap of different speakers from the source.
+ */
+export function planSegmentLanes<T extends LanePlanSegment>(segments: ReadonlyArray<T>): Record<string, number> {
+  const map: Record<string, number> = {};
+  const sorted = [...segments].sort((a, b) => a.start - b.start);
+  const lastEnd: [number, number] = [Number.NEGATIVE_INFINITY, Number.NEGATIVE_INFINITY];
+  const speakerKey = (s: T) => s.speaker ?? "0";
+
+  for (let i = 0; i < sorted.length; i++) {
+    const s = sorted[i];
+    const explicit = typeof s.lane === "number"
+      ? s.lane
+      : (s.extra && typeof s.extra.lane === "number" ? (s.extra.lane as number) : undefined);
+    let lane = 0;
+    if (typeof explicit === "number") {
+      lane = Math.abs(explicit) % 2;
+    } else {
+      let overlapsOther = false;
+      for (let j = 0; j < i; j++) {
+        const p = sorted[j];
+        if (p.end > s.start + OVERLAP_EPS_SECS && speakerKey(p) !== speakerKey(s)) {
+          overlapsOther = true;
+          break;
+        }
+      }
+      if (overlapsOther && lastEnd[1] <= s.start + OVERLAP_EPS_SECS) {
+        lane = 1;
+      }
+    }
+    map[s.id] = lane;
+    lastEnd[lane] = Math.max(lastEnd[lane], s.end);
+  }
+  return map;
+}
+

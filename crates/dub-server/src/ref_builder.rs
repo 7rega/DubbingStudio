@@ -1044,7 +1044,21 @@ pub fn build_speaker_refs(
     let heard: Vec<Option<String>> = if asr_batch.is_empty() {
         Vec::new()
     } else {
-        asr.transcribe_many(&asr_batch, "auto")
+        let batch = asr.transcribe_many(&asr_batch, "auto");
+        if let Some(err) = batch.error.as_deref() {
+            eprintln!("[ref_builder] ASR-пакет: не распознано {}/{}: {err}", batch.failed, asr_batch.len());
+            emit(
+                progress,
+                "tts",
+                &format!(
+                    "⚠ референсы: ASR не распознал {}/{} файлов — {}",
+                    batch.failed,
+                    asr_batch.len(),
+                    err
+                ),
+            );
+        }
+        batch.items
     };
 
     let want_secs_key = ref_secs_key(ref_secs);

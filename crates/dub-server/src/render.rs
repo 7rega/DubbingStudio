@@ -22,6 +22,13 @@ use std::time::Duration;
 use crate::media;
 use crate::wavio;
 
+/// Синхронизировать env-переменную backend-а ONNX ASR с текущей настройкой (exec_config читает её
+/// при создании сессии Parakeet). Иначе после смены настроек в процессе остаётся старое значение.
+fn sync_asr_backend_env(models_root: &Path) {
+    let backend = crate::models::stage_backend(models_root, "asr_backend");
+    std::env::set_var("DUB_ASR_BACKEND", backend);
+}
+
 /// Транскрибировать реф-клипы спикеров выбранным ASR-движком, заполнив ref_texts (уже заданные — пропуск).
 /// Пустой транскрипт не пишем. Общий шаг pack-рефов и обрезанных клон-рефов.
 fn fill_ref_texts(
@@ -131,6 +138,27 @@ pub(crate) fn checkpoint_qc_asr_warn(dir: &Path, seg_id: &str, warn: Option<&str
             }
             None => {
                 if s.extra.remove("qc_asr_warn").is_none() {
+                    return;
+                }
+            }
+        }
+        let _ = crate::save_project_unlocked(dir, &cur);
+    }
+}
+
+/// Атомарно выставить или сбросить флаг экстренной подгонки `s.extra["fit_emergency"]`.
+pub(crate) fn checkpoint_fit_emergency(dir: &Path, seg_id: &str, warn: Option<&str>) {
+    let Ok(_guard) = crate::PROJECT_WRITE_LOCK.lock() else { return; };
+    let proj_path = dir.join("project.json");
+    let Ok(text) = std::fs::read_to_string(&proj_path) else { return; };
+    let Ok(mut cur) = dub_core::Project::from_json(&text) else { return; };
+    if let Some(s) = cur.segments.iter_mut().find(|s| s.id == seg_id) {
+        match warn {
+            Some(reason) => {
+                s.extra.insert("fit_emergency".to_string(), json!(reason));
+            }
+            None => {
+                if s.extra.remove("fit_emergency").is_none() {
                     return;
                 }
             }
@@ -1555,6 +1583,270 @@ fn hum_range_db(samples: &[f32], sr: i32) -> f64 {
     20.0 * (peak / trough.max(1e-9)).log10()
 }
 
+/// Загрузить локальный TTS (Higgs DLL/server или Drama 3) и его audiocpp-сервер.
+/// Вынесено из build_dub, чтобы можно было перезагрузить TTS после выгрузки VRAM перед GPU-ASR QC.
+fn load_tts_runtime(
+    paths: &RenderPaths,
+    dirty_count: usize,
+    cloud_tts_on: bool,
+    progress: &Progress,
+) -> Result<(Option<Arc<TtsEngine>>, Option<Arc<Mutex<AudiocppServer>>>), String> {
+    let is_audiocpp_tts = paths.tts_engine == "higgs"
+        && paths.higgs_execution == "server"
+        && paths.higgs_quant != "q6_k"
+        && paths.higgs_quant != "q4_k_m";
+
+    let mut audiocpp_srv: Option<Arc<Mutex<AudiocppServer>>> = None;
+    let engine: Option<Arc<TtsEngine>> = if dirty_count == 0 {
+        None
+    } else if cloud_tts_on {
+        emit(progress, "tts", "TTS через облако (OpenRouter) — локальные движки не загружаем");
+        None
+    } else {
+        // Гарантированно глушим зависшие процессы локальной LLM перед стартом локального TTS
+        dub_llm::LlamaServer::kill_zombie_processes(&std::path::PathBuf::from("llama-server.exe"));
+
+        if is_audiocpp_tts {
+            let engine_name = "Higgs Audio v3";
+            emit(progress, "tts", "Higgs Audio v3 TTS: инициализация аудио-сервера audio.cpp...");
+            *paths.tts_cache.lock().unwrap() = None;
+
+            let model_path = crate::models::resolve_higgs_gguf_path(&paths.higgs_model_root, &paths.higgs_quant)
+                .ok_or_else(|| {
+                    format!(
+                        "Модель Higgs Audio v3 ({}) не найдена в {}",
+                        paths.higgs_quant,
+                        paths.higgs_model_root.display()
+                    )
+                })?;
+            let model_family = "higgs_audio_tts".to_string();
+            let model_id = "higgs_audio_tts".to_string();
+
+            let audiocpp_bin = if paths.audiocpp_bin.is_file() {
+                paths.audiocpp_bin.clone()
+            } else {
+                let tools_audiocpp = paths.audiocpp_bin.parent().unwrap_or(&paths.models_root);
+                audiocpp::resolve_audiocpp_bin(tools_audiocpp)
+            };
+
+            let mut opts = AudiocppServerOpts::new(&audiocpp_bin, &model_path);
+            opts.model_family = model_family;
+            opts.model_id = model_id;
+            opts.backend = paths.higgs_backend.clone();
+            opts.device = paths.higgs_device;
+            opts.threads = paths.higgs_threads;
+            opts.ready_timeout_secs = 60;
+
+            let global = crate::global_audiocpp_server();
+            let mut guard = global.lock().unwrap();
+
+            let srv_handle = if let Some(ref existing_arc) = *guard {
+                let mut existing = existing_arc.lock().unwrap();
+                if existing.can_reuse(&opts) {
+                    emit(progress, "tts", &format!("{engine_name} TTS: переиспользование активного сервера audio.cpp..."));
+                    existing_arc.clone()
+                } else {
+                    emit(progress, "tts", &format!("{engine_name} TTS: смена модели или параметров, перезапуск аудио-сервера..."));
+                    existing.stop();
+                    drop(existing);
+                    *guard = None;
+
+                    emit(progress, "tts", &format!("{engine_name} TTS: запуск audiocpp_server с моделью {}...", model_path.file_name().unwrap_or_default().to_string_lossy()));
+                    let srv = AudiocppServer::start(opts)
+                        .map_err(|e| format!("Сбой запуска audiocpp_server: {e}"))?;
+                    let arc = Arc::new(Mutex::new(srv));
+                    *guard = Some(arc.clone());
+                    arc
+                }
+            } else {
+                emit(progress, "tts", &format!("{engine_name} TTS: запуск audiocpp_server с моделью {}...", model_path.file_name().unwrap_or_default().to_string_lossy()));
+                let srv = AudiocppServer::start(opts)
+                    .map_err(|e| format!("Сбой запуска audiocpp_server: {e}"))?;
+                let arc = Arc::new(Mutex::new(srv));
+                *guard = Some(arc.clone());
+                arc
+            };
+
+            audiocpp_srv = Some(srv_handle);
+            None
+        } else if paths.tts_engine == "drama3" {
+            // При переходе на Drama 3 останавливаем активный audiocpp_server
+            let global = crate::global_audiocpp_server();
+            if let Ok(mut guard) = global.lock() {
+                if let Some(srv_arc) = guard.take() {
+                    if let Ok(mut srv) = srv_arc.lock() {
+                        srv.stop();
+                    }
+                }
+            }
+            let key = EngineKey {
+                dll: crate::models::drama_dll(&paths.models_root),
+                model_root: paths.models_root.join("drama3"),
+                backend: "cuda".to_string(),
+                device: paths.higgs_device,
+                threads: paths.higgs_threads,
+                quant: "drama3".to_string(),
+            };
+            let mut cache = paths.tts_cache.lock().unwrap();
+            if let Some((ref cached_key, ref eng)) = *cache {
+                if cached_key == &key {
+                    emit(progress, "tts", "Drama 3 TTS: используем уже загруженную модель из кэша");
+                    Some(eng.clone())
+                } else {
+                    emit(progress, "tts", "Drama 3 TTS: параметры изменились, выгружаем старую модель...");
+                    *cache = None;
+                    emit(progress, "tts", "Drama 3 TTS: загружаем модель в память/VRAM...");
+                    let e = Arc::new(TtsEngine::Drama(load_drama(paths)?));
+                    *cache = Some((key, e.clone()));
+                    Some(e)
+                }
+            } else {
+                emit(progress, "tts", "Drama 3 TTS: загружаем модель в память/VRAM...");
+                let e = Arc::new(TtsEngine::Drama(load_drama(paths)?));
+                *cache = Some((key, e.clone()));
+                Some(e)
+            }
+        } else {
+            // При переходе на Higgs DLL останавливаем активный audiocpp_server
+            let global = crate::global_audiocpp_server();
+            if let Ok(mut guard) = global.lock() {
+                if let Some(srv_arc) = guard.take() {
+                    if let Ok(mut srv) = srv_arc.lock() {
+                        srv.stop();
+                    }
+                }
+            }
+            if paths.tts_engine == "higgs" && paths.higgs_execution == "server" && (paths.higgs_quant == "q6_k" || paths.higgs_quant == "q4_k_m") {
+                emit(progress, "tts", &format!("Higgs {}: кванты Q4/Q6 поддерживаются только через DLL (переключение на audiocpp_engine.dll)...", paths.higgs_quant));
+            }
+            let key = EngineKey {
+                dll: paths.higgs_dll.clone(),
+                model_root: paths.higgs_model_root.clone(),
+                backend: paths.higgs_backend.clone(),
+                device: paths.higgs_device,
+                threads: paths.higgs_threads,
+                quant: paths.higgs_quant.clone(),
+            };
+            let mut cache = paths.tts_cache.lock().unwrap();
+            if let Some((ref cached_key, ref eng)) = *cache {
+                if cached_key == &key {
+                    emit(progress, "tts", "Higgs TTS: используем уже загруженную модель из кэша");
+                    Some(eng.clone())
+                } else {
+                    emit(progress, "tts", "Higgs TTS: параметры изменились, выгружаем старую модель...");
+                    *cache = None; // выгружаем старую
+                    let e = AudiocppEngine::load(&paths.higgs_dll).map_err(|e| format!("загрузка Higgs DLL: {e}"))?;
+                    emit(progress, "tts", "Higgs TTS: загружаем новую модель...");
+                    e.load_model(
+                        &paths.higgs_model_root,
+                        &paths.higgs_backend,
+                        paths.higgs_device,
+                        paths.higgs_threads,
+                        Some(paths.higgs_quant.as_str()),
+                    )
+                    .map_err(|e| format!("Higgs load_model: {e}"))?;
+                    let e_arc = Arc::new(TtsEngine::Higgs(e));
+                    *cache = Some((key, e_arc.clone()));
+                    Some(e_arc)
+                }
+            } else {
+                emit(progress, "tts", "Higgs TTS: загружаем модель в память/VRAM...");
+                let e = AudiocppEngine::load(&paths.higgs_dll).map_err(|e| format!("загрузка Higgs DLL: {e}"))?;
+                e.load_model(
+                    &paths.higgs_model_root,
+                    &paths.higgs_backend,
+                    paths.higgs_device,
+                    paths.higgs_threads,
+                    Some(paths.higgs_quant.as_str()),
+                )
+                .map_err(|e| format!("Higgs load_model: {e}"))?;
+                let e_arc = Arc::new(TtsEngine::Higgs(e));
+                *cache = Some((key, e_arc.clone()));
+                Some(e_arc)
+            }
+        }
+    };
+    Ok((engine, audiocpp_srv))
+}
+
+/// Выгрузить TTS из VRAM/RAM (локальный Arc, кэш и глобальный audiocpp-сервер) перед GPU-ASR.
+fn unload_tts_runtime(
+    engine: &mut Option<Arc<TtsEngine>>,
+    audiocpp_srv: &mut Option<Arc<Mutex<AudiocppServer>>>,
+    tts_cache: &Arc<Mutex<Option<(EngineKey, Arc<TtsEngine>)>>>,
+) -> bool {
+    let had_any = engine.is_some() || audiocpp_srv.is_some() || tts_cache.lock().map(|c| c.is_some()).unwrap_or(false);
+    *engine = None;
+    *audiocpp_srv = None;
+    if let Ok(mut cache) = tts_cache.lock() {
+        *cache = None;
+    }
+    if had_any {
+        eprintln!("[memory] Выгружаем TTS из VRAM/RAM перед GPU-ASR (QC)");
+    }
+    crate::evict_tts_cache();
+    had_any
+}
+
+/// Дождаться реального освобождения VRAM после выгрузки TTS: опрашиваем NVML, пока свободная память
+/// не стабилизируется (дольше фиксированного sleep в evict_tts_cache). NVML недоступен -> пауза 1.5с.
+fn wait_for_vram_release(progress: &Progress, timeout: Duration, tts_was_loaded: bool) {
+    if !tts_was_loaded {
+        std::thread::sleep(Duration::from_millis(400));
+        return;
+    }
+    let (_, total) = match crate::hw::vram_info() {
+        Some(v) => v,
+        None => {
+            eprintln!("[memory] NVML недоступен — ждём 1.5с после выгрузки TTS");
+            std::thread::sleep(Duration::from_millis(1500));
+            return;
+        }
+    };
+    let start = std::time::Instant::now();
+    let mut first_free: Option<u64> = None;
+    let mut last_free: Option<u64> = None;
+    let mut stable = 0usize;
+    let mut announced = false;
+    let mut last_logged_free: Option<u64> = None;
+    loop {
+        let free = crate::hw::vram_info().map(|(f, _)| f).unwrap_or(0);
+        let free_mb = free as f64 / 1_048_576.0;
+        let total_mb = total as f64 / 1_048_576.0;
+        let baseline = *first_free.get_or_insert(free);
+        if !announced {
+            emit(progress, "tts", &format!("ожидание освобождения VRAM: свободно {free_mb:.0}/{total_mb:.0} МБ"));
+            announced = true;
+            last_logged_free = Some(free);
+        } else if last_logged_free.map_or(true, |f| f.abs_diff(free) >= 256 * 1024 * 1024) {
+            eprintln!("[memory] ожидание VRAM: свободно {free_mb:.0}/{total_mb:.0} МБ");
+            last_logged_free = Some(free);
+        }
+        if last_free == Some(free) {
+            stable += 1;
+        } else {
+            stable = 0;
+        }
+        last_free = Some(free);
+        let elapsed = start.elapsed();
+        // После явного роста свободной VRAM хватает короткой стабильности; без роста ждём дольше.
+        let grown = free > baseline.saturating_add(256 * 1024 * 1024);
+        let stable_needed = if grown { 3 } else { 6 };
+        if elapsed >= Duration::from_millis(1000) && stable >= stable_needed {
+            emit(progress, "tts", &format!("VRAM освобождена: свободно {free_mb:.0}/{total_mb:.0} МБ"));
+            return;
+        }
+        if elapsed >= timeout {
+            emit(progress, "tts", &format!(
+                "⚠ VRAM не стабилизировалась за {:.0}с (свободно {free_mb:.0}/{total_mb:.0} МБ) — пробуем GPU-ASR",
+                timeout.as_secs_f64()
+            ));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Полный аудио-конвейер дубляжа -> путь к new_audio. Порт _build_dub/_regen_dub (TTS+fit+timeline+mix).
 fn build_dub(
     proj: &Project,
@@ -1568,9 +1860,8 @@ fn build_dub(
 ) -> Result<PathBuf, String> {
     let wd = &paths.work_dir;
     // Сегменты с непустым tgt (как в питоне: только строки с текстом синтезируются). Несём индекс в
-    // ПОЛНОМ списке proj.segments — слот next.start считается по индексу i+1 полного списка (порт
-    // pipeline.py:207: nxt = segs[i+1].start, где segs — весь транскрипт, пустые пропускаются continue,
-    // но индекс i+1 идёт по полному списку).
+    // ПОЛНОМ списке proj.segments (для id/логов/кэша); границы слотов считаются по плану укладки
+    // `plan_segment_slots` по реально выводимым сегментам (скрытые/пустые не блокируют слот).
     // Порт project.write_artifacts: HIDDEN строки исключаются целиком (нет ни дубляжа, ни субтитра);
     // keep_original — остаются (сплайсим оригинал, без TTS), даже если tgt непустой.
     let seg_hidden = |s: &dub_core::Segment| s.extra.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1875,6 +2166,7 @@ fn build_dub(
                 qc.set_check_timbre(qc_voice_timbre_on);
                 voice_qc = Some(qc);
             }
+            sync_asr_backend_env(&paths.models_root);
             let mut asr = crate::models::build_engine(&paths.asr);
             // Передаём полный список proj.segments, чтобы проверка оверлапов и добор фраз видели ВСЕХ спикеров!
             let (new_refs, new_texts, new_alts) = crate::ref_builder::build_speaker_refs(
@@ -1928,6 +2220,7 @@ fn build_dub(
         if needs_asr {
             // Реф-транскрипция выбранным движком (Parakeet/Whisper), а НЕ захардкоженным Parakeet — иначе у
             // Whisper-only юзера (без Parakeet-модели) ref_text молча не считался бы. build_engine сам решает.
+            sync_asr_backend_env(&paths.models_root);
             let mut asr = crate::models::build_engine(&paths.asr);
             fill_ref_texts(asr.as_mut(), &pack_refs, &mut ref_texts);
         }
@@ -2050,181 +2343,8 @@ fn build_dub(
     // 4) TTS каждый сегмент через Higgs или Drama 3.
     // Облачный TTS (OpenRouter) вместо локального: тяжёлую DLL + модель НЕ грузим вовсе — в этом и
     // смысл (снять самую тяжёлую часть). engine=None; синтез идёт по облачной ветке ниже.
-    let is_audiocpp_tts = paths.tts_engine == "higgs"
-        && paths.higgs_execution == "server"
-        && paths.higgs_quant != "q6_k"
-        && paths.higgs_quant != "q4_k_m";
-
-    let mut audiocpp_srv: Option<Arc<Mutex<AudiocppServer>>> = None;
-    let engine: Option<Arc<TtsEngine>> = if dirty_count == 0 {
-        None
-    } else if cloud_tts_on {
-        emit(progress, "tts", "TTS через облако (OpenRouter) — локальные движки не загружаем");
-        None
-    } else {
-        // Гарантированно глушим зависшие процессы локальной LLM перед стартом локального TTS
-        dub_llm::LlamaServer::kill_zombie_processes(&std::path::PathBuf::from("llama-server.exe"));
-
-        if is_audiocpp_tts {
-            let engine_name = "Higgs Audio v3";
-            emit(progress, "tts", "Higgs Audio v3 TTS: инициализация аудио-сервера audio.cpp...");
-            *paths.tts_cache.lock().unwrap() = None;
-
-            let model_path = crate::models::resolve_higgs_gguf_path(&paths.higgs_model_root, &paths.higgs_quant)
-                .ok_or_else(|| {
-                    format!(
-                        "Модель Higgs Audio v3 ({}) не найдена в {}",
-                        paths.higgs_quant,
-                        paths.higgs_model_root.display()
-                    )
-                })?;
-            let model_family = "higgs_audio_tts".to_string();
-            let model_id = "higgs_audio_tts".to_string();
-
-        let audiocpp_bin = if paths.audiocpp_bin.is_file() {
-            paths.audiocpp_bin.clone()
-        } else {
-            let tools_audiocpp = paths.audiocpp_bin.parent().unwrap_or(&paths.models_root);
-            audiocpp::resolve_audiocpp_bin(tools_audiocpp)
-        };
-
-        let mut opts = AudiocppServerOpts::new(&audiocpp_bin, &model_path);
-        opts.model_family = model_family;
-        opts.model_id = model_id;
-        opts.backend = paths.higgs_backend.clone();
-        opts.device = paths.higgs_device;
-        opts.threads = paths.higgs_threads;
-        opts.ready_timeout_secs = 60;
-
-        let global = crate::global_audiocpp_server();
-        let mut guard = global.lock().unwrap();
-
-        let srv_handle = if let Some(ref existing_arc) = *guard {
-            let mut existing = existing_arc.lock().unwrap();
-            if existing.can_reuse(&opts) {
-                emit(progress, "tts", &format!("{engine_name} TTS: переиспользование активного сервера audio.cpp..."));
-                existing_arc.clone()
-            } else {
-                emit(progress, "tts", &format!("{engine_name} TTS: смена модели или параметров, перезапуск аудио-сервера..."));
-                existing.stop();
-                drop(existing);
-                *guard = None;
-
-                emit(progress, "tts", &format!("{engine_name} TTS: запуск audiocpp_server с моделью {}...", model_path.file_name().unwrap_or_default().to_string_lossy()));
-                let srv = AudiocppServer::start(opts)
-                    .map_err(|e| format!("Сбой запуска audiocpp_server: {e}"))?;
-                let arc = Arc::new(Mutex::new(srv));
-                *guard = Some(arc.clone());
-                arc
-            }
-        } else {
-            emit(progress, "tts", &format!("{engine_name} TTS: запуск audiocpp_server с моделью {}...", model_path.file_name().unwrap_or_default().to_string_lossy()));
-            let srv = AudiocppServer::start(opts)
-                .map_err(|e| format!("Сбой запуска audiocpp_server: {e}"))?;
-            let arc = Arc::new(Mutex::new(srv));
-            *guard = Some(arc.clone());
-            arc
-        };
-
-        audiocpp_srv = Some(srv_handle);
-        None
-    } else if paths.tts_engine == "drama3" {
-        // При переходе на Drama 3 останавливаем активный audiocpp_server
-        let global = crate::global_audiocpp_server();
-        if let Ok(mut guard) = global.lock() {
-            if let Some(srv_arc) = guard.take() {
-                if let Ok(mut srv) = srv_arc.lock() {
-                    srv.stop();
-                }
-            }
-        }
-        let key = EngineKey {
-            dll: crate::models::drama_dll(&paths.models_root),
-            model_root: paths.models_root.join("drama3"),
-            backend: "cuda".to_string(),
-            device: paths.higgs_device,
-            threads: paths.higgs_threads,
-            quant: "drama3".to_string(),
-        };
-        let mut cache = paths.tts_cache.lock().unwrap();
-        if let Some((ref cached_key, ref eng)) = *cache {
-            if cached_key == &key {
-                emit(progress, "tts", "Drama 3 TTS: используем уже загруженную модель из кэша");
-                Some(eng.clone())
-            } else {
-                emit(progress, "tts", "Drama 3 TTS: параметры изменились, выгружаем старую модель...");
-                *cache = None;
-                emit(progress, "tts", "Drama 3 TTS: загружаем модель в память/VRAM...");
-                let e = Arc::new(TtsEngine::Drama(load_drama(paths)?));
-                *cache = Some((key, e.clone()));
-                Some(e)
-            }
-        } else {
-            emit(progress, "tts", "Drama 3 TTS: загружаем модель в память/VRAM...");
-            let e = Arc::new(TtsEngine::Drama(load_drama(paths)?));
-            *cache = Some((key, e.clone()));
-            Some(e)
-        }
-    } else {
-        // При переходе на Higgs DLL останавливаем активный audiocpp_server
-        let global = crate::global_audiocpp_server();
-        if let Ok(mut guard) = global.lock() {
-            if let Some(srv_arc) = guard.take() {
-                if let Ok(mut srv) = srv_arc.lock() {
-                    srv.stop();
-                }
-            }
-        }
-        if paths.tts_engine == "higgs" && paths.higgs_execution == "server" && (paths.higgs_quant == "q6_k" || paths.higgs_quant == "q4_k_m") {
-            emit(progress, "tts", &format!("Higgs {}: кванты Q4/Q6 поддерживаются только через DLL (переключение на audiocpp_engine.dll)...", paths.higgs_quant));
-        }
-        let key = EngineKey {
-            dll: paths.higgs_dll.clone(),
-            model_root: paths.higgs_model_root.clone(),
-            backend: paths.higgs_backend.clone(),
-            device: paths.higgs_device,
-            threads: paths.higgs_threads,
-            quant: paths.higgs_quant.clone(),
-        };
-        let mut cache = paths.tts_cache.lock().unwrap();
-        if let Some((ref cached_key, ref eng)) = *cache {
-            if cached_key == &key {
-                emit(progress, "tts", "Higgs TTS: используем уже загруженную модель из кэша");
-                Some(eng.clone())
-            } else {
-                emit(progress, "tts", "Higgs TTS: параметры изменились, выгружаем старую модель...");
-                *cache = None; // выгружаем старую
-                let e = AudiocppEngine::load(&paths.higgs_dll).map_err(|e| format!("загрузка Higgs DLL: {e}"))?;
-                emit(progress, "tts", "Higgs TTS: загружаем новую модель...");
-                e.load_model(
-                    &paths.higgs_model_root,
-                    &paths.higgs_backend,
-                    paths.higgs_device,
-                    paths.higgs_threads,
-                    Some(paths.higgs_quant.as_str()),
-                )
-                .map_err(|e| format!("Higgs load_model: {e}"))?;
-                let e_arc = Arc::new(TtsEngine::Higgs(e));
-                *cache = Some((key, e_arc.clone()));
-                Some(e_arc)
-            }
-        } else {
-            emit(progress, "tts", "Higgs TTS: загружаем модель в память/VRAM...");
-            let e = AudiocppEngine::load(&paths.higgs_dll).map_err(|e| format!("загрузка Higgs DLL: {e}"))?;
-            e.load_model(
-                &paths.higgs_model_root,
-                &paths.higgs_backend,
-                paths.higgs_device,
-                paths.higgs_threads,
-                Some(paths.higgs_quant.as_str()),
-            )
-            .map_err(|e| format!("Higgs load_model: {e}"))?;
-            let e_arc = Arc::new(TtsEngine::Higgs(e));
-            *cache = Some((key, e_arc.clone()));
-            Some(e_arc)
-        }
-    }
-};
+    let (mut engine, mut audiocpp_srv) =
+        load_tts_runtime(paths, dirty_count, cloud_tts_on, progress)?;
 
     // Автокастинг облачных голосов по полу спикера: мужскому спикеру — мужской голос, женскому — женский,
     // разным спикерам — разные. Пол — F0-замер (как в кастинге), голоса модели — динамически из API, пол
@@ -2280,6 +2400,9 @@ fn build_dub(
     // placed = [(at, wav_path, dur, lane, gain_db)]. 2-lane multitrack timeline (Субтитры 1 & Субтитры 2).
     let mut placed: Vec<(f64, PathBuf, f64, usize, f64)> = Vec::with_capacity(segs.len());
     let mut cursors = [0.0f64; 2];
+    // Предрасчёт дорожек и границ слотов: sequential-речь не раскладывается на 2 дорожки и не
+    // накладывается; Lane 1 — только настоящий оверлап оригинала или ручной extra["lane"].
+    let slot_plan = plan_segment_slots(&segs, total);
     // Анти-артефактные счётчики на весь ролик: consec — проблемные фразы ПОДРЯД (сброс на чистой);
     // retry_budget — суммарный лимит ретраев по длине ролика (лестница из 5 попыток длиннее старой).
     let mut consec = 0usize;
@@ -2288,8 +2411,9 @@ fn build_dub(
     // Альтернативные рефы спикеров (ступени 4-5 лестницы ретраев) — из того же скоринга/REF-QC,
     // что и main-рефы (alt_refs построены выше в build_speaker_refs).
     // QC-список синтезированных в этом прогоне фраз: (fi, индекс в placed, raw-wav, tgt-текст, спикер,
-    // target_slot, eff_cap, путь fit-файла, ref_wav, ref_text) — после цикла сверяем транскрипцией и пересинтезируем несовпавшие.
-    let mut qc_list: Vec<(usize, usize, PathBuf, String, String, f64, f64, PathBuf, PathBuf, Option<String>)> = Vec::new();
+    // target_slot, room_limit, eff_cap, путь fit-файла, ref_wav, ref_text) — после цикла сверяем
+    // транскрипцией и пересинтезируем несовпавшие (с той же целью/границей, без сдвига соседей).
+    let mut qc_list: Vec<(usize, usize, PathBuf, String, String, f64, f64, f64, PathBuf, PathBuf, Option<String>)> = Vec::new();
     // Телеметрия укладки (#107): сколько сегментов превысили потолок режима.
     let mut fit_total = 0usize;
     let mut fit_over_cap = 0usize;
@@ -2315,9 +2439,10 @@ fn build_dub(
     };
     let fit_cps = dub_core::fit::table_cps(&proj.tgt_lang);
     let fit_passthrough = timing_mode == dub_core::fit::TimingMode::Free;
+    let is_natural = timing_mode == dub_core::fit::TimingMode::Natural;
     let effective_pause_squeeze = pause_squeeze_on && !fit_passthrough;
     emit(progress, "mix", match timing_mode {
-        dub_core::fit::TimingMode::Natural => "подгонка хронометража: Естественный (жёсткий потолок atempo, свободный хвост room)",
+        dub_core::fit::TimingMode::Natural => "подгонка хронометража: Естественный (цель — длительность реплики; в допуске не трогаем; хвост — только запас)",
         dub_core::fit::TimingMode::Strict => "подгонка хронометража: Строгий синхрон (границы реплики, ускорение до x4.0)",
         dub_core::fit::TimingMode::Free => "подгонка хронометража: Без ускорения (100% чистый выход TTS)",
     });
@@ -2472,7 +2597,7 @@ fn build_dub(
         crate::voice_qc::DramaAnchorPool::default()
     };
     let mut comp_stats = CompositeEmoRefStats::default();
-    for &(fi, s) in segs.iter() {
+    for (si, &(fi, s)) in segs.iter().enumerate() {
         if paths.is_cancelled() {
             emit(progress, "tts", "⏹ Озвучка приостановлена пользователем");
             return Err("Озвучка приостановлена пользователем".to_string());
@@ -2488,7 +2613,7 @@ fn build_dub(
         // 'оставить оригинал': вырезаем ИСХОДНУЮ речь сюда, без TTS и без atempo-подгонки (порт _build_dub keep-ветки).
         // Режем СРАЗУ в 24к моно (питон media.trim(..., sr=24000)) — timeline кладёт по sr ПЕРВОГО файла (TTS=24к),
         // без ресемпла; 44.1к-вырез играл бы не на той скорости. Без промежуточного 16к (не терять ВЧ).
-        let lane = get_segment_lane(s, &cursors);
+        let lane = slot_plan[si].lane;
         let seg_volume = s.extra.get("volume")
             .or_else(|| s.extra.get("gain_percent"))
             .or_else(|| s.extra.get("gain"))
@@ -2498,9 +2623,11 @@ fn build_dub(
             .clamp(0.0, 200.0);
         if seg_keep(s) {
             media::trim(&vocals, &raw, s.start, s.end, 24_000)?;
-            let at = s.start.max(cursors[lane]);
+            let at = if is_natural { s.start } else { s.start.max(cursors[lane]) };
             let d = media::duration(&raw)?;
-            cursors[lane] = at + d;
+            if !is_natural {
+                cursors[lane] = at + d;
+            }
             placed.push((at, raw, d, lane, seg_volume));
             continue;
         }
@@ -2645,6 +2772,7 @@ fn build_dub(
                             // Если клип не был существенно обрезан и рядом уже есть .txt — экономим дорогой вызов ASR "auto".
                             let trimmed_short = src_dur > 0.0 && src_dur > paths.ref_secs + 0.1;
                             let txt_content = if smart_ref_on && (trimmed_short || sidecar_txt.is_none()) {
+                                sync_asr_backend_env(&paths.models_root);
                                 let mut asr = crate::models::build_engine(&paths.asr);
                                 if let Ok(rsegs) = asr.transcribe(&out, "auto") {
                                     let t = rsegs
@@ -2935,22 +3063,14 @@ fn build_dub(
         } else {
             0.0
         };
-        let lane = get_segment_lane(s, &cursors);
+        let lane = slot_plan[si].lane;
         let onset = s.start + lead_in;
-        let at = onset.max(cursors[lane]);
-        let nxt = {
-            let mut found = total;
-            for next_s in &proj.segments[(fi + 1)..] {
-                let next_lane = get_segment_lane(next_s, &cursors);
-                if next_lane == lane {
-                    found = next_s.start;
-                    break;
-                }
-            }
-            found
-        };
+        // Natural: старт фразы фиксирован по оригинальному таймингу — соседние фразы не сдвигаются.
+        let at = if is_natural { onset } else { onset.max(cursors[lane]) };
+        let nxt = slot_plan[si].next_start;
         let slot_info = dub_core::fit::slot(onset, s.end, at, nxt, &fit_rules);
         let target_slot = slot_info.target;
+        let room_limit = slot_info.room;
 
         // ── MULTI-TAKE: адаптивный отбор дублей ──
         if multitake_on && need_synth && !kept_original && !cloud_tts_on && (engine.is_some() || audiocpp_srv.is_some()) {
@@ -3110,10 +3230,12 @@ fn build_dub(
         }
 
         // Единый расчёт слота и потолка через dub_core::fit:
-        // - Natural: свободный хвост `room`, жёсткий потолок `max_stretch` (1.30x для < 1.5с), без скрытой эскалации;
+        // - Natural: цель — длительность реплики, в допуске не трогаем; хвост room — жёсткая граница/запас,
+        //   штатный потолок max_stretch (1.30x для < 1.5с); экстренное ускорение до room — только чтобы
+        //   не выйти за границу и не сдвинуть соседа;
         // - Strict: точные границы реплики (`s.end - onset`), до `4.0x`;
         // - Free: 100% чистый выход TTS (без сжатия пауз и без `atempo`).
-        let drift = (cursors[lane] - s.start).max(0.0);
+        let drift = if is_natural { 0.0 } else { (cursors[lane] - s.start).max(0.0) };
         let raw_dur = media::duration(&raw).unwrap_or(0.0);
         let needed = dub_core::fit::needed(raw_dur, target_slot);
         let eff_cap = dub_core::fit::eff_cap(slot_info.cap, needed, drift, &fit_rules);
@@ -3124,7 +3246,7 @@ fn build_dub(
                 fit_over_cap += 1;
                 match timing_mode {
                     dub_core::fit::TimingMode::Natural => emit(progress, "mix", &format!(
-                        "сегмент {fi}: не влезло в жёсткий лимит x{eff_cap:.2} (нужно x{needed:.2}, слот {target_slot:.2}с) — рекомендуется сократить текст"
+                        "сегмент {fi}: не влезло в лимит x{eff_cap:.2} (нужно x{needed:.2}, длительность реплики {target_slot:.2}с, хвост {room_limit:.2}с) — рекомендуется сократить текст"
                     )),
                     dub_core::fit::TimingMode::Strict => emit(progress, "mix", &format!(
                         "сегмент {fi}: нужно растянуть x{needed:.2} (слот {target_slot:.2}с), кап x{eff_cap:.2} — текст быстрее нормы"
@@ -3136,8 +3258,31 @@ fn build_dub(
                 }
             }
         }
-        let (fit, d) = fit_to_slot(&raw, target_slot, &fitp, eff_cap, effective_pause_squeeze, fit_passthrough)?;
-        cursors[lane] = at + d;
+        let (fit, d, fit_emergency) = fit_to_slot(
+            &raw,
+            target_slot,
+            room_limit,
+            &fitp,
+            eff_cap,
+            effective_pause_squeeze,
+            fit_passthrough,
+            timing_mode,
+        )?;
+        if is_natural {
+            if fit_emergency {
+                let msg = format!(
+                    "экстренное ускорение до границы окна ({d:.2}с) — фраза не влезла в лимит x{eff_cap:.2}; соседние фразы не сдвигаются"
+                );
+                eprintln!("[fit] сегмент {fi}: {msg}");
+                emit(progress, "mix", &format!("⚠ сегмент {fi}: {msg}"));
+                checkpoint_fit_emergency(wd, &s.id, Some(&msg));
+            } else if s.extra.get("fit_emergency").is_some() {
+                checkpoint_fit_emergency(wd, &s.id, None);
+            }
+        }
+        if !is_natural {
+            cursors[lane] = at + d;
+        }
         placed.push((at, fit, d, lane, seg_volume));
         // В QC — только реально синтезированное в этом прогоне (кэш уже проверялся в своём прогоне).
         // kept_original (оригинальная реплика вместо неспасаемого выкрика) НЕ сверяем: там исходный
@@ -3152,6 +3297,7 @@ fn build_dub(
                 s.tgt_text.trim().to_string(),
                 s.speaker.clone().unwrap_or_else(|| "0".into()),
                 target_slot,
+                room_limit,
                 eff_cap,
                 fitp,
                 ref_wav.clone(),
@@ -3196,9 +3342,18 @@ fn build_dub(
         .map(|v| v == "1")
         .unwrap_or(false);
     if run_qc_asr && !qc_list.is_empty() {
+        // Один QC-ASR за раз: не даём параллельным/повторным проходам поднять второй ASR-процесс.
+        let _asr_process_guard = crate::lock_asr_process();
         emit(progress, "tts", &format!("QC: сверка {} фраз транскрипцией (WER/CER + проверка обрыва)", qc_list.len()));
-        // На CPU можно держать один экземпляр ASR на обе проверки; на GPU обязательно выгружаем перед пересинтезом TTS.
+        // На CPU можно держать один экземпляр ASR на обе проверки; на GPU перед ASR обязательно
+        // выгружаем локальный TTS (Drama/Higgs) из VRAM, иначе CrisperWhisper/Parakeet не стартуют.
         let asr_on_cpu = crate::models::stage_backend(&paths.models_root, "asr_backend") == "cpu";
+        if asr_on_cpu {
+            sync_asr_backend_env(&paths.models_root);
+        } else {
+            let had_tts = unload_tts_runtime(&mut engine, &mut audiocpp_srv, &paths.tts_cache);
+            wait_for_vram_release(progress, Duration::from_secs(20), had_tts);
+        }
         let mut cpu_asr_holder = if asr_on_cpu {
             Some(crate::models::build_engine(&paths.asr))
         } else {
@@ -3207,19 +3362,24 @@ fn build_dub(
         // `None` означает сбой пакетного ASR/отсутствующий JSON, а `Some("")` — честно
         // распознанную тишину. Первое нельзя считать браком TTS: иначе падение Whisper
         // пересинтезирует весь ролик до трёх раз. Второе по-прежнему идёт в qc_check_text.
-        let (bad_idx, skipped) = {
+        let (bad_idx, skipped, first_error) = {
             let mut bad_idx: Vec<usize> = Vec::new();
             let mut skipped = 0usize;
+            let mut first_error: Option<String> = None;
             let mut tmp_gpu_asr = if asr_on_cpu {
                 None
             } else {
+                sync_asr_backend_env(&paths.models_root);
                 Some(crate::models::build_engine(&paths.asr))
             };
             let qc_asr = cpu_asr_holder.as_mut().or(tmp_gpu_asr.as_mut()).unwrap();
             let files: Vec<PathBuf> = qc_list.iter().map(|q| q.2.clone()).collect();
-            let heard = qc_asr.transcribe_many(&files, &proj.tgt_lang);
+            let batch = qc_asr.transcribe_many(&files, &proj.tgt_lang);
+            if let Some(err) = batch.error.clone() {
+                first_error = Some(err);
+            }
             for (i, q) in qc_list.iter().enumerate() {
-                let Some(h) = heard.get(i).and_then(|x| x.as_deref()) else {
+                let Some(h) = batch.items.get(i).and_then(|x| x.as_deref()) else {
                     skipped += 1;
                     continue;
                 };
@@ -3230,18 +3390,30 @@ fn build_dub(
                     checkpoint_qc_asr_warn(wd, &proj.segments[q.0].id, None);
                 }
             }
-            (bad_idx, skipped)
-        }; // tmp_gpu_asr дропается здесь, освобождая VRAM перед циклом пересинтеза TTS
+            (bad_idx, skipped, first_error)
+        }; // tmp_gpu_asr дропается здесь; перед пересинтезом TTS перезагружаем при необходимости
         if skipped > 0 {
-            emit(progress, "tts", &format!(
-                "⚠ QC: ASR не вернул результат для {skipped} фраз — пересинтез по ним пропущен"
-            ));
+            if let Some(err) = first_error.as_deref() {
+                eprintln!("[qc_asr] ASR не вернул результат для {skipped} из {} фраз: {err}", qc_list.len());
+                emit(progress, "tts", &format!(
+                    "⚠ QC: ASR не вернул результат для {skipped} фраз ({err}) — пересинтез по ним пропущен"
+                ));
+            } else {
+                emit(progress, "tts", &format!(
+                    "⚠ QC: ASR не вернул результат для {skipped} фраз — пересинтез по ним пропущен"
+                ));
+            }
         }
         if !bad_idx.is_empty() {
             emit(progress, "tts", &format!("QC: {} фраз не совпали с переводом — пересинтез", bad_idx.len()));
+            if !asr_on_cpu && !engine_dead {
+                let (e, s) = load_tts_runtime(paths, dirty_count, cloud_tts_on, progress)?;
+                engine = e;
+                audiocpp_srv = s;
+            }
             for &i in &bad_idx {
                 if engine_dead { break; } // движок мёртв — остальные QC не пересинтезируем
-                let (fi, pidx, raw, tgtq, spk, qc_target, qc_cap, fitp, seg_rw, seg_rt) = &qc_list[i];
+                let (fi, pidx, raw, tgtq, spk, qc_target, qc_room, qc_cap, fitp, seg_rw, seg_rt) = &qc_list[i];
                 let s = &proj.segments[*fi];
                 let custom_temp: Option<f64> = s.extra.get("temp")
                     .or_else(|| s.extra.get("temperature"))
@@ -3353,10 +3525,27 @@ fn build_dub(
                     }
                     let wav = AudiocppEngine::encode_wav(&smp, r, 1);
                     if std::fs::write(raw, &wav).is_ok() {
-                        // пере-fit в тот же слот с тем же target и eff_cap, что в основном проходе.
-                        if let Ok((nf, nd)) = fit_to_slot(raw, *qc_target, fitp, *qc_cap, effective_pause_squeeze, fit_passthrough) {
+                        // пере-fit в ту же цель/границу с тем же eff_cap, что в основном проходе.
+                        if let Ok((nf, nd, emergency_fit)) = fit_to_slot(
+                            raw,
+                            *qc_target,
+                            *qc_room,
+                            fitp,
+                            *qc_cap,
+                            effective_pause_squeeze,
+                            fit_passthrough,
+                            timing_mode,
+                        ) {
                             placed[*pidx].1 = nf;
                             placed[*pidx].2 = nd;
+                            if is_natural && emergency_fit {
+                                let msg = format!(
+                                    "экстренное ускорение после QC-пересинтеза ({nd:.2}с) — фраза не влезла в лимит x{qc_cap:.2}; соседние фразы не сдвигаются"
+                                );
+                                eprintln!("[fit] сегмент {fi}: {msg}");
+                                emit(progress, "mix", &format!("⚠ сегмент {fi}: {msg}"));
+                                checkpoint_fit_emergency(wd, &s.id, Some(&msg));
+                            }
                             fixed = true;
                             emit(progress, "tts", &format!("QC: фраза #{} пересинтезирована (попытка {})", fi + 1, k + 1));
                             break;
@@ -3369,18 +3558,28 @@ fn build_dub(
             }
             // финальная сверка пересинтезированных — честный отчёт в журнал + флаг qc_asr_warn в project.json
             let mut still = 0usize;
-            let skipped_final = {
+            // Перед повторным GPU-ASR снова выгружаем перезагруженный для пересинтеза TTS.
+            if !asr_on_cpu {
+                let had_tts = unload_tts_runtime(&mut engine, &mut audiocpp_srv, &paths.tts_cache);
+                wait_for_vram_release(progress, Duration::from_secs(20), had_tts);
+            }
+            let (skipped_final, final_error) = {
                 let mut skipped_final = 0usize;
+                let mut final_error: Option<String> = None;
                 let mut tmp_gpu_asr = if asr_on_cpu {
                     None
                 } else {
+                    sync_asr_backend_env(&paths.models_root);
                     Some(crate::models::build_engine(&paths.asr))
                 };
                 let qc_asr = cpu_asr_holder.as_mut().or(tmp_gpu_asr.as_mut()).unwrap();
                 let files2: Vec<PathBuf> = bad_idx.iter().map(|&i| qc_list[i].2.clone()).collect();
-                let heard2 = qc_asr.transcribe_many(&files2, &proj.tgt_lang);
+                let batch2 = qc_asr.transcribe_many(&files2, &proj.tgt_lang);
+                if let Some(err) = batch2.error.clone() {
+                    final_error = Some(err);
+                }
                 for (j, &i) in bad_idx.iter().enumerate() {
-                    let Some(h) = heard2.get(j).and_then(|x| x.as_deref()) else {
+                    let Some(h) = batch2.items.get(j).and_then(|x| x.as_deref()) else {
                         skipped_final += 1;
                         continue;
                     };
@@ -3394,12 +3593,19 @@ fn build_dub(
                         checkpoint_qc_asr_warn(wd, &proj.segments[fi_seg].id, None);
                     }
                 }
-                skipped_final
-            }; // tmp_gpu_asr дропается здесь, освобождая VRAM
+                (skipped_final, final_error)
+            }; // tmp_gpu_asr дропается здесь
             if skipped_final > 0 {
-                emit(progress, "tts", &format!(
-                    "⚠ QC: повторный ASR не вернул результат для {skipped_final} пересинтезированных фраз"
-                ));
+                if let Some(err) = final_error.as_deref() {
+                    eprintln!("[qc_asr] повторный ASR не вернул результат для {skipped_final} фраз: {err}");
+                    emit(progress, "tts", &format!(
+                        "⚠ QC: повторный ASR не вернул результат для {skipped_final} пересинтезированных фраз ({err})"
+                    ));
+                } else {
+                    emit(progress, "tts", &format!(
+                        "⚠ QC: повторный ASR не вернул результат для {skipped_final} пересинтезированных фраз"
+                    ));
+                }
             }
             let confirmed_fixed = bad_idx.len().saturating_sub(still + skipped_final);
             emit(progress, "tts", &format!(
@@ -3716,25 +3922,29 @@ fn build_speech_blocks(spans: &[(f64, f64)]) -> Vec<media::SpeechBlock> {
 }
 
 /// Ускорить или замедлить дубль под target_dur. factor>1 ускоряет (укорачивает); <1 замедляет
-/// (растягивает). Замедление ограничено MIN_SLOW=0.85 (~15% растяжения), чтобы голос не тянулся
-/// неестественно. `cap` — потолок ускорения (считается у вызова: seg_cap + дрейф-эскалация).
-/// `pause_squeeze` — умное сжатие пауз перед применением time-stretch.
-/// `passthrough` — режим «Без ускорения» (100% чистый выход TTS без сжатия пауз и без `atempo`).
-/// Возвращает путь уложенного файла И его фактическую длительность.
+/// (растягивает). Для Strict/Free сохранена прежняя логика (замедление ограничено 0.85, допуск
+/// 0.98..1.02). Для Natural используется `fit_to_slot_natural`: свободный хвост room не растягивает
+/// фразу, а служит жёсткой границей; экстренное ускорение выше cap допускается только чтобы не выйти
+/// за room и не сдвинуть соседа. Возвращает путь, фактическую длительность и флаг экстренной подгонки.
 fn fit_to_slot(
     seg_wav: &Path,
     target_dur: f64,
+    room_limit: f64,
     work_path: &Path,
     cap: f64,
     pause_squeeze: bool,
     passthrough: bool,
-) -> Result<(PathBuf, f64), String> {
+    timing_mode: dub_core::fit::TimingMode,
+) -> Result<(PathBuf, f64, bool), String> {
+    if timing_mode == dub_core::fit::TimingMode::Natural {
+        return fit_to_slot_natural(seg_wav, target_dur, room_limit, work_path, cap, pause_squeeze);
+    }
     let actual = media::duration(seg_wav)?;
     if passthrough || target_dur <= 0.05 || actual <= 0.05 {
         if std::fs::copy(seg_wav, work_path).is_ok() {
-            return Ok((work_path.to_path_buf(), actual.max(0.0)));
+            return Ok((work_path.to_path_buf(), actual.max(0.0), false));
         }
-        return Ok((seg_wav.to_path_buf(), actual.max(0.0)));
+        return Ok((seg_wav.to_path_buf(), actual.max(0.0), false));
     }
     const MIN_SLOW: f64 = 0.85;
 
@@ -3757,43 +3967,169 @@ fn fit_to_slot(
             // Если паузы сжаты и этого хватило, сохраняем результат в work_path
             let _ = std::fs::copy(&cur_wav, work_path);
             let _ = std::fs::remove_file(&cur_wav);
-            return Ok((work_path.to_path_buf(), actual_dur));
+            return Ok((work_path.to_path_buf(), actual_dur, false));
         }
         // Сохраняем результат в work_path, чтобы seg_{sid}_fit.wav ВСЕГДА был актуален и перезаписан
         if std::fs::copy(seg_wav, work_path).is_ok() {
-            return Ok((work_path.to_path_buf(), actual));
+            return Ok((work_path.to_path_buf(), actual, false));
         }
-        return Ok((seg_wav.to_path_buf(), actual));
+        return Ok((seg_wav.to_path_buf(), actual, false));
     }
     media::time_stretch(&cur_wav, work_path, factor)?;
     if cur_wav.as_path() != seg_wav {
         let _ = std::fs::remove_file(&cur_wav);
     }
     let d = media::duration(work_path).unwrap_or(actual_dur / factor);
-    Ok((work_path.to_path_buf(), d))
+    Ok((work_path.to_path_buf(), d, false))
 }
 
-/// Вычислить дорожку субтитров (Lane 0 / Lane 1) для сегмента:
-/// 1. При наличии явного s.extra["lane"] (ручной Drag-and-Drop) — используем его.
-/// 2. Иначе — гибридный алгоритм: спикер 0 -> дорожка 0, спикер 1 -> дорожка 1,
-///    при занятости предпочтительной дорожки — вытеснение на свободную (collision-free overflow).
-fn get_segment_lane(s: &dub_core::Segment, cursors: &[f64; 2]) -> usize {
-    if let Some(lane) = s.extra.get("lane").and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|x| x.max(0) as u64))) {
-        (lane as usize) % 2
-    } else {
-        let spk_num = s.speaker.as_deref().and_then(|spk| spk.parse::<usize>().ok()).unwrap_or(0);
-        let pref = spk_num % 2;
-        let other = 1 - pref;
-        if cursors[pref] <= s.start {
-            pref
-        } else if cursors[other] <= s.start {
-            other
-        } else if cursors[pref] <= cursors[other] {
-            pref
-        } else {
-            other
+/// Natural: подгонка к длительности реплики в пределах допуска, с жёсткой границей room.
+/// В пределах допуска и `<= room` файл не трогаем (свободный хвост остаётся тишиной).
+/// Если не влезает даже с cap — экстренно ускоряем до room (вариант A), чтобы не сдвигать соседа.
+fn fit_to_slot_natural(
+    seg_wav: &Path,
+    target_dur: f64,
+    room_limit: f64,
+    work_path: &Path,
+    cap: f64,
+    pause_squeeze: bool,
+) -> Result<(PathBuf, f64, bool), String> {
+    use dub_core::fit::{plan_natural_fit, NaturalFitAction, NATURAL_MAX_SLOW};
+    let actual = media::duration(seg_wav)?;
+    if target_dur <= 0.05 || actual <= 0.05 {
+        if std::fs::copy(seg_wav, work_path).is_ok() {
+            return Ok((work_path.to_path_buf(), actual.max(0.0), false));
+        }
+        return Ok((seg_wav.to_path_buf(), actual.max(0.0), false));
+    }
+    let room = room_limit.max(dub_core::fit::MIN_SLOT);
+    let mut cur_wav = seg_wav.to_path_buf();
+    let mut actual_dur = actual;
+
+    if matches!(
+        plan_natural_fit(actual_dur, target_dur, room, cap, NATURAL_MAX_SLOW, pause_squeeze, false),
+        NaturalFitAction::SqueezePauses
+    ) {
+        let sq_path = work_path.with_extension("squeezed.wav");
+        if let Ok((p, sq_dur)) = media::squeeze_internal_pauses_wav(seg_wav, &sq_path, target_dur) {
+            cur_wav = p;
+            actual_dur = sq_dur;
         }
     }
+
+    let action = plan_natural_fit(actual_dur, target_dur, room, cap, NATURAL_MAX_SLOW, false, true);
+    match action {
+        NaturalFitAction::Untouched => {
+            if cur_wav.as_path() != seg_wav {
+                if std::fs::copy(&cur_wav, work_path).is_ok() {
+                    let _ = std::fs::remove_file(&cur_wav);
+                    return Ok((work_path.to_path_buf(), actual_dur, false));
+                }
+                return Ok((cur_wav, actual_dur, false));
+            }
+            if std::fs::copy(seg_wav, work_path).is_ok() {
+                return Ok((work_path.to_path_buf(), actual_dur, false));
+            }
+            return Ok((seg_wav.to_path_buf(), actual_dur, false));
+        }
+        NaturalFitAction::Atempo { factor, emergency } => {
+            media::time_stretch(&cur_wav, work_path, factor)?;
+            if cur_wav.as_path() != seg_wav {
+                let _ = std::fs::remove_file(&cur_wav);
+            }
+            let d = media::duration(work_path).unwrap_or(actual_dur / factor);
+            Ok((work_path.to_path_buf(), d, emergency))
+        }
+        NaturalFitAction::SqueezePauses => {
+            // Второй вызов идёт с pause_squeeze=false, сюда попасть не должны.
+            Err("natural fit: unexpected SqueezePauses state".to_string())
+        }
+    }
+}
+
+/// План укладки одного выводимого сегмента: дорожка и абсолютная граница слота (начало следующей
+/// реплики, до которой можно тянуть текущую фразу).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SegmentSlotPlan {
+    lane: usize,
+    next_start: f64,
+}
+
+/// Минимальный оверлап оригинала (сек), чтобы считать наложение настоящим (реплики разных спикеров).
+const OVERLAP_EPS_SECS: f64 = 0.15;
+
+fn explicit_lane(s: &dub_core::Segment) -> Option<usize> {
+    s.extra
+        .get("lane")
+        .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|x| x.max(0) as u64)))
+        .map(|lane| (lane as usize) % 2)
+}
+
+fn segment_speaker_key(s: &dub_core::Segment) -> &str {
+    s.speaker.as_deref().unwrap_or("0")
+}
+
+/// Предрасчёт плана укладки по списку реально выводимых сегментов (`segs` в хронологическом порядке).
+///
+/// Дорожки:
+/// - явный `extra["lane"]` уважается;
+/// - обычная последовательная речь (в том числе разные спикеры подряд, один спикер, переполнение
+///   дубляжа) всегда идёт по Lane 0 — никакого автоматического вытеснения на вторую дорожку;
+/// - Lane 1 назначается только при настоящем наложении в оригинале на реплику другого спикера
+///   (`prev.end > cur.start + 0.15`) и если Lane 1 свободна.
+///
+/// Слот (`next_start`):
+/// - по умолчанию — старт следующего по хронологии выводимого сегмента (независимо от дорожки);
+/// - при настоящем/ручном наложении на другой дорожке — старт следующего сегмента на своей дорожке
+///   (разрешаем реальную параллельную речь), либо `total`.
+fn plan_segment_slots(segs: &[(usize, &dub_core::Segment)], total: f64) -> Vec<SegmentSlotPlan> {
+    let n = segs.len();
+    let mut lanes = vec![0usize; n];
+    let mut last_end = [f64::NEG_INFINITY; 2];
+    for i in 0..n {
+        let s = segs[i].1;
+        let lane = if let Some(l) = explicit_lane(s) {
+            l
+        } else {
+            let overlaps_other = (0..i).any(|j| {
+                let p = segs[j].1;
+                p.end > s.start + OVERLAP_EPS_SECS && segment_speaker_key(p) != segment_speaker_key(s)
+            });
+            if overlaps_other && last_end[1] <= s.start + OVERLAP_EPS_SECS {
+                1
+            } else {
+                0
+            }
+        };
+        lanes[i] = lane;
+        last_end[lane] = last_end[lane].max(s.end);
+    }
+
+    let mut plans = Vec::with_capacity(n);
+    for i in 0..n {
+        let s = segs[i].1;
+        let lane = lanes[i];
+        let next_start = if i + 1 >= n {
+            total
+        } else {
+            let next_s = segs[i + 1].1;
+            let concurrent_overlap = lanes[i + 1] != lane && next_s.start < s.end - OVERLAP_EPS_SECS;
+            if concurrent_overlap {
+                let mut found = total;
+                for k in (i + 1)..n {
+                    if lanes[k] == lane {
+                        found = segs[k].1.start.min(total);
+                        break;
+                    }
+                }
+                found
+            } else {
+                next_s.start.min(total)
+            }
+        };
+        plans.push(SegmentSlotPlan { lane, next_start });
+    }
+    plans
 }
 
 /// Уложить сегменты на 2-дорожечный таймлайн (Субтитры 1 и Субтитры 2) с независимыми курсорами
@@ -4869,5 +5205,61 @@ mod tests {
             ]),
         );
         assert_eq!(sync_words_text_until(&s, 2.6).as_deref(), Some("One two"));
+    }
+
+    fn seg_spk(id: &str, start: f64, end: f64, speaker: &str) -> Segment {
+        let mut s = seg(id, start, end, "");
+        s.speaker = Some(speaker.to_string());
+        s
+    }
+
+    #[test]
+    fn slot_plan_alternating_speakers_stay_on_lane0_and_bound_by_next() {
+        let a = seg_spk("a", 0.0, 1.0, "0");
+        let b = seg_spk("b", 1.1, 2.0, "1");
+        let c = seg_spk("c", 2.1, 3.0, "0");
+        let segs = vec![(0, &a), (1, &b), (2, &c)];
+        let plans = plan_segment_slots(&segs, 5.0);
+        assert!(plans.iter().all(|p| p.lane == 0), "sequential dialogue must stay on lane 0: {plans:?}");
+        assert!((plans[0].next_start - 1.1).abs() < 1e-9);
+        assert!((plans[1].next_start - 2.1).abs() < 1e-9);
+        assert!((plans[2].next_start - 5.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slot_plan_same_speaker_sequential_stays_lane0() {
+        let a = seg_spk("a", 0.0, 1.0, "0");
+        let b = seg_spk("b", 1.05, 2.0, "0");
+        let segs = vec![(0, &a), (1, &b)];
+        let plans = plan_segment_slots(&segs, 4.0);
+        assert_eq!(plans[0].lane, 0);
+        assert_eq!(plans[1].lane, 0);
+        assert!((plans[0].next_start - 1.05).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slot_plan_real_overlap_uses_lane1_and_allows_parallel_room() {
+        let a = seg_spk("a", 0.0, 3.0, "0");
+        let b = seg_spk("b", 1.0, 2.0, "1");
+        let c = seg_spk("c", 4.0, 5.0, "0");
+        let segs = vec![(0, &a), (1, &b), (2, &c)];
+        let plans = plan_segment_slots(&segs, 6.0);
+        assert_eq!(plans[0].lane, 0);
+        assert_eq!(plans[1].lane, 1, "real overlap of different speakers goes to lane 1");
+        assert_eq!(plans[2].lane, 0);
+        assert!((plans[0].next_start - 4.0).abs() < 1e-9, "overlapped phrase keeps room until next same-lane phrase");
+        assert!((plans[1].next_start - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn slot_plan_manual_lane_is_respected() {
+        let mut a = seg_spk("a", 0.0, 1.0, "0");
+        a.extra.insert("lane".into(), serde_json::json!(1));
+        let b = seg_spk("b", 1.1, 2.0, "1");
+        let segs = vec![(0, &a), (1, &b)];
+        let plans = plan_segment_slots(&segs, 3.0);
+        assert_eq!(plans[0].lane, 1);
+        assert_eq!(plans[1].lane, 0);
+        assert!((plans[0].next_start - 1.1).abs() < 1e-9);
     }
 }

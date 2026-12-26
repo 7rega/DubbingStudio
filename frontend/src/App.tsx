@@ -15,7 +15,7 @@ import BridgeHost from "./components/BridgeHost";
 import { PROJECT_CHANGED, type ChangeNotice } from "./lib/mcpBridge";
 import { stripHiggsTags } from "./components/HiggsTagMenu";
 import { useVideoLifecycle, type SeekRequest } from "./hooks/useVideoLifecycle";
-import { decimatePeaks, clampTime, computeFallbackPeaks, computeVisibleTimeTicks, findNextSegment, findPrevSegment } from "./lib/timelineUtils";
+import { decimatePeaks, clampTime, computeFallbackPeaks, computeVisibleTimeTicks, findNextSegment, findPrevSegment, planSegmentLanes } from "./lib/timelineUtils";
 import { usePlaybackStore } from "./lib/playbackStore";
 import { SubtitleListPane } from "./components/SubtitleListPane";
 import { TiledWaveformTrack, TimelinePlayhead, TimelineSegmentBlock, TimelineVocalDelimiter } from "./components/TimelineParts";
@@ -3125,53 +3125,9 @@ function MultiTrackTimeline({
   const total = Math.max(0.1, duration);
   const totalPx = Math.max(800, total * zoom);
 
-  // Hybrid Lane Allocation: precalculate Lane 0 / Lane 1 for every segment with collision-free overflow
-  const segmentLanes = useMemo(() => {
-    const map: Record<string, number> = {};
-    let lastEndLane0 = 0;
-    let lastEndLane1 = 0;
-    const sorted = [...segments].sort((a, b) => a.start - b.start);
-    for (const s of sorted) {
-      const explicitLane = typeof s.lane === "number"
-        ? s.lane
-        : (s.extra && typeof s.extra.lane === "number" ? s.extra.lane : undefined);
-      if (typeof explicitLane === "number") {
-        const l = Math.abs(explicitLane) % 2;
-        map[s.id] = l;
-        if (l === 0) lastEndLane0 = Math.max(lastEndLane0, s.end);
-        else lastEndLane1 = Math.max(lastEndLane1, s.end);
-      } else {
-        const spkNum = parseInt(s.speaker ?? "0", 10) || 0;
-        const pref = spkNum % 2;
-        let chosen = pref;
-        if (pref === 0) {
-          if (lastEndLane0 <= s.start) {
-            chosen = 0;
-          } else if (lastEndLane1 <= s.start) {
-            chosen = 1;
-          } else if (lastEndLane0 <= lastEndLane1) {
-            chosen = 0;
-          } else {
-            chosen = 1;
-          }
-        } else {
-          if (lastEndLane1 <= s.start) {
-            chosen = 1;
-          } else if (lastEndLane0 <= s.start) {
-            chosen = 0;
-          } else if (lastEndLane1 <= lastEndLane0) {
-            chosen = 1;
-          } else {
-            chosen = 0;
-          }
-        }
-        map[s.id] = chosen;
-        if (chosen === 0) lastEndLane0 = Math.max(lastEndLane0, s.end);
-        else lastEndLane1 = Math.max(lastEndLane1, s.end);
-      }
-    }
-    return map;
-  }, [segments]);
+  // Lane allocation mirrors the backend: sequential speech stays on lane 0, lane 1 is only for
+  // explicit lanes or genuine source overlaps of different speakers.
+  const segmentLanes = useMemo(() => planSegmentLanes(segments), [segments]);
 
   const { lane0Count, lane1Count, segmentIndexMap } = useMemo(() => {
     let l0 = 0;

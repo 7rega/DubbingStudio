@@ -833,7 +833,7 @@
       "strict": "严格同步",
       "free": "不加速",
       "recommended": "推荐",
-      "naturalHint": "推荐：支持时自适应 TTS 语速，利用下一句前的空隙，并严格限制 atempo 上限为 1.25×（短句 1.30×）。",
+      "naturalHint": "推荐：以原句时长为目标；容差（±5%）内不改动，句尾空隙只作余量。加速上限 1.25×（短句 1.30×），减速下限 0.85×。",
       "strictHint": "严格对齐字幕边界：允许 atempo 最高加速至 4.0×（密集台词可能偏快）。",
       "freeHint": "100% 纯净 TTS 输出：不做语速调节、不压缩停顿、不做 atempo 变速（密集对话可能出现顺延偏移）。",
       "engineNote": "原生 TTS 语速仅用于 Higgs server；Drama 3 仅应用时间窗与 atempo 策略。"

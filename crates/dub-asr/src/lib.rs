@@ -181,6 +181,26 @@ pub struct SpeakerSegment {
     pub speaker: i32,
 }
 
+/// Результат пакетной транскрипции (QC/референсы): по элементу на файл + диагностика сбоев.
+/// `error` — первая/основная причина (чтобы вызывающий мог показать её в журнале, а не гадать по None).
+#[derive(Debug, Clone, Default)]
+pub struct BatchTranscription {
+    pub items: Vec<Option<String>>,
+    pub error: Option<String>,
+    pub failed: usize,
+}
+
+impl BatchTranscription {
+    /// Все файлы не распознаны по общей причине (сервер не стартовал, язык не поддерживается и т.п.).
+    pub fn all_failed(count: usize, error: impl Into<String>) -> Self {
+        Self {
+            items: vec![None; count],
+            error: Some(error.into()),
+            failed: count,
+        }
+    }
+}
+
 /// Единый интерфейс ASR-движка: транскрипция whole-clip и per-speaker (реплики). Реализуют Parakeet
 /// (`Asr`) и Whisper (`WhisperAsr`) — analyze выбирает движок по настройке (models/active.json), не зная
 /// деталей. Методы берут `&Path` (объект-трейт: без дженериков).
@@ -200,19 +220,37 @@ pub trait AsrEngine {
         let words = self.transcribe_words(wav, lang)?;
         Ok(segment_words_with_diarization(&words, turns, SEG_MAX_GAP, SEG_MAX_DUR))
     }
-    /// Пакетная транскрипция МНОГИХ коротких файлов → полный текст каждого (None = не распознан/сбой).
-    /// Дефолт — цикл transcribe (Parakeet in-process и так быстр); Whisper переопределяет ОДНИМ
-    /// сабпроцессом на весь список (старт процесса дорогой, 333 файла по-одному — минуты впустую).
-    /// Используется QC-верификацией синтеза в рендере (сверка сказанного с ожидаемым переводом).
-    fn transcribe_many(&mut self, files: &[std::path::PathBuf], lang: &str) -> Vec<Option<String>> {
-        files
-            .iter()
-            .map(|f| {
-                self.transcribe(f, lang)
-                    .ok()
-                    .map(|segs| segs.into_iter().map(|s| s.text).collect::<Vec<_>>().join(" "))
-            })
-            .collect()
+    /// Пакетная транскрипция МНОГИХ коротких файлов → полный текст каждого + диагностика сбоев.
+    /// Дефолт — цикл transcribe (Parakeet in-process и так быстр); Whisper/Crisper переопределяют
+    /// ОДНИМ прогоном/сервером на весь список (старт процесса/сервера дорогой).
+    /// Используется QC-верификацией синтеза в рендере и сборкой референсов.
+    fn transcribe_many(&mut self, files: &[std::path::PathBuf], lang: &str) -> BatchTranscription {
+        let mut items = Vec::with_capacity(files.len());
+        let mut error: Option<String> = None;
+        let mut failed = 0usize;
+        for f in files {
+            match self.transcribe(f, lang) {
+                Ok(segs) => items.push(Some(
+                    segs.into_iter().map(|s| s.text).collect::<Vec<_>>().join(" "),
+                )),
+                Err(e) => {
+                    failed += 1;
+                    if error.is_none() {
+                        eprintln!("[asr] transcribe_many: ошибка для {}: {e}", f.display());
+                        error = Some(format!("{}: {e}", f.display()));
+                    }
+                    items.push(None);
+                }
+            }
+        }
+        if failed > 1 {
+            eprintln!(
+                "[asr] transcribe_many: не распознано {failed} из {} файлов; первая ошибка: {}",
+                files.len(),
+                error.as_deref().unwrap_or("-")
+            );
+        }
+        BatchTranscription { items, error, failed }
     }
 }
 
@@ -1077,5 +1115,32 @@ mod dedup_tests {
         sanitize_parakeet_words(&mut words, &audio, sr as u32);
         assert!(words[0].end < 0.8, "Слово 'Hi' должно быть отрезано по концу звучания (<0.8с), факт: {}", words[0].end);
         assert!(words[0].end >= 0.4, "Слово не должно быть отрезано раньше звучания (>=0.4с), факт: {}", words[0].end);
+    }
+
+    struct FailingAsr;
+
+    impl AsrEngine for FailingAsr {
+        fn transcribe(&mut self, _wav: &Path, _lang: &str) -> Result<Vec<Segment>, AsrError> {
+            Err(AsrError::Transcribe("boom".into()))
+        }
+        fn transcribe_turns(&mut self, _wav: &Path, _turns: &[Turn], _lang: &str) -> Result<Vec<SpeakerSegment>, AsrError> {
+            Err(AsrError::Transcribe("boom".into()))
+        }
+        fn transcribe_words(&mut self, _wav: &Path, _lang: &str) -> Result<Vec<Word>, AsrError> {
+            Err(AsrError::Transcribe("boom".into()))
+        }
+    }
+
+    #[test]
+    fn batch_transcription_reports_first_error_and_failed_count() {
+        let files = vec![std::path::PathBuf::from("a.wav"), std::path::PathBuf::from("b.wav")];
+        let mut asr = FailingAsr;
+        let res = asr.transcribe_many(&files, "ru");
+        assert_eq!(res.items.len(), 2);
+        assert!(res.items.iter().all(|x| x.is_none()));
+        assert_eq!(res.failed, 2);
+        let err = res.error.expect("first error must be reported");
+        assert!(err.contains("a.wav"), "error should name first file: {err}");
+        assert!(err.contains("boom"), "error should keep cause: {err}");
     }
 }

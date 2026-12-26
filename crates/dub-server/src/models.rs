@@ -672,6 +672,13 @@ pub fn higgs_ref_secs(mroot: &Path) -> f64 {
     sel_num(mroot, "higgs_ref_secs").filter(|s| *s > 0.0 && *s <= 60.0).unwrap_or(12.0)
 }
 
+/// Разрешён ли автоматический откат ASR на CPU: только если пользователь выбрал CPU или Авто.
+/// Явный GPU (`asr_backend=gpu|cuda`) — строгий режим: при сбое CUDA возвращаем ошибку в журнал,
+/// а не уходим молча на нереально долгий CPU-прогон.
+pub fn asr_cpu_fallback_allowed(sel: &Value) -> bool {
+    !matches!(pick(sel, "asr_backend"), Some("gpu") | Some("cuda"))
+}
+
 /// Выбор ASR-движка для одной джобы: Parakeet (каталог TDT), Whisper (бинарь + модель) либо Qwen3 (audiocpp).
 #[derive(Debug, Clone)]
 pub enum AsrChoice {
@@ -683,6 +690,7 @@ pub enum AsrChoice {
         compute: String,
         device: String,
         xxl_args: Option<String>,
+        allow_cpu_fallback: bool,
     },
     Qwen3 {
         cli: PathBuf,
@@ -698,6 +706,7 @@ pub enum AsrChoice {
         langid_model: PathBuf,
         backend: String,
         mode: String,
+        allow_cpu_fallback: bool,
     },
 }
 
@@ -941,6 +950,7 @@ pub fn resolve_asr_choice(repo_root: &Path, mroot: &Path, sel: &Value) -> AsrCho
                 langid_model,
                 backend,
                 mode,
+                allow_cpu_fallback: asr_cpu_fallback_allowed(sel),
             };
         }
     }
@@ -1001,6 +1011,7 @@ pub fn resolve_asr_choice(repo_root: &Path, mroot: &Path, sel: &Value) -> AsrCho
                 compute,
                 device,
                 xxl_args,
+                allow_cpu_fallback: asr_cpu_fallback_allowed(sel),
             };
         }
     }
@@ -1026,14 +1037,20 @@ fn whisper_cuda_libs_present(bin: &std::path::Path) -> bool {
 pub fn build_engine(choice: &AsrChoice) -> Box<dyn dub_asr::AsrEngine> {
     match choice {
         AsrChoice::Parakeet(dir) => Box::new(dub_asr::Asr::new(dir)),
-        AsrChoice::Whisper { bin, model_dir, model, compute, device, xxl_args } => {
-            Box::new(dub_asr::WhisperAsr::new(bin, model_dir, model, compute, device, xxl_args.clone()))
+        AsrChoice::Whisper { bin, model_dir, model, compute, device, xxl_args, allow_cpu_fallback } => {
+            Box::new(
+                dub_asr::WhisperAsr::new(bin, model_dir, model, compute, device, xxl_args.clone())
+                    .with_cpu_fallback(*allow_cpu_fallback),
+            )
         }
         AsrChoice::Qwen3 { cli, asr_model, aligner_model, vad_model, backend } => {
             Box::new(dub_asr::Qwen3Asr::new(cli, asr_model, aligner_model, vad_model, backend))
         }
-        AsrChoice::CrisperWhisper { server_bin, model_path, tcpp_dll, langid_model, backend, mode } => {
-            Box::new(dub_asr::CrisperWhisperAsr::new(server_bin, model_path, tcpp_dll, langid_model, backend, mode))
+        AsrChoice::CrisperWhisper { server_bin, model_path, tcpp_dll, langid_model, backend, mode, allow_cpu_fallback } => {
+            Box::new(
+                dub_asr::CrisperWhisperAsr::new(server_bin, model_path, tcpp_dll, langid_model, backend, mode)
+                    .with_cpu_fallback(*allow_cpu_fallback),
+            )
         }
     }
 }
@@ -1460,5 +1477,14 @@ mod provider_tests {
         assert_eq!(proxy_mode(&json!({ "proxy_mode": "off", "proxy_on": "1", "proxy_url": "h:1" })), ProxyMode::Off);
         assert_eq!(proxy_kind(&json!({ "proxy_kind": "socks5" })), ProxyKind::Socks5);
         assert_eq!(proxy_kind(&json!({})), ProxyKind::Http);
+    }
+
+    #[test]
+    fn asr_cpu_fallback_only_for_cpu_or_auto() {
+        assert!(asr_cpu_fallback_allowed(&serde_json::json!({})));
+        assert!(asr_cpu_fallback_allowed(&serde_json::json!({"asr_backend": "auto"})));
+        assert!(asr_cpu_fallback_allowed(&serde_json::json!({"asr_backend": "cpu"})));
+        assert!(!asr_cpu_fallback_allowed(&serde_json::json!({"asr_backend": "gpu"})));
+        assert!(!asr_cpu_fallback_allowed(&serde_json::json!({"asr_backend": "cuda"})));
     }
 }

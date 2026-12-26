@@ -9,7 +9,7 @@
 //! per-speaker раскладываем слова whole-clip по репликам, затем сегментируем внутри каждой.
 
 use crate::segment::{segment_words, Segment, Word, SEG_MAX_GAP, SEG_MAX_DUR};
-use crate::{load_wav_16k_mono, AsrEngine, AsrError, SpeakerSegment, Turn, TARGET_SR};
+use crate::{load_wav_16k_mono, AsrEngine, AsrError, BatchTranscription, SpeakerSegment, Turn, TARGET_SR};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -90,6 +90,8 @@ pub struct WhisperAsr {
     device: String,
     /// Дополнительные аргументы командной строки WhisperXXL.
     xxl_args: Option<String>,
+    /// Разрешён ли автоматический откат CUDA→CPU (только при выборе CPU/Авто, не при явном GPU).
+    allow_cpu_fallback: bool,
     detected_language: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
 
@@ -109,8 +111,15 @@ impl WhisperAsr {
             compute: compute.into(),
             device: device.into(),
             xxl_args,
+            allow_cpu_fallback: true,
             detected_language: Default::default(),
         }
+    }
+
+    /// Настроить политику автоматического отката CUDA→CPU (false — строгий GPU).
+    pub fn with_cpu_fallback(mut self, allow: bool) -> Self {
+        self.allow_cpu_fallback = allow;
+        self
     }
 
     /// Авто-выбор пути:
@@ -309,7 +318,7 @@ impl WhisperAsr {
             // АВТО-ФОЛБЭК cuda -> cpu: дефолт девайса теперь cuda (быстрее в разы на NVIDIA), но на
             // машине без CUDA/либ сабпроцесс падает — повторяем ОДИН раз на cpu с безопасным int8
             // (float16 на CPU роняет CTranslate2 — гард #41). device=="cpu" сюда не зайдёт (нет рекурсии).
-            if self.device == "cuda" {
+            if self.device == "cuda" && self.allow_cpu_fallback {
                 eprintln!("[whisper] CUDA failed (code {:?}), falling back to CPU/int8.\n[whisper] stderr: {}\n[whisper] stdout: {}", out.status.code(), stderr.trim(), stdout.trim());
                 let mut fb = self.clone();
                 fb.device = "cpu".into();
@@ -368,9 +377,9 @@ impl AsrEngine for WhisperAsr {
     /// Пакет: ОДИН сабпроцесс на весь список (filelist .txt — Purfview поддерживает; старт процесса
     /// дорогой, поэтому не по-файлово). JSONы читаем по stem'ам входных файлов. Сбой пакета -> все None
     /// (вызывающий QC это переживает: непроверенные сегменты просто не ретраятся по ASR-критерию).
-    fn transcribe_many(&mut self, files: &[PathBuf], lang: &str) -> Vec<Option<String>> {
+    fn transcribe_many(&mut self, files: &[PathBuf], lang: &str) -> BatchTranscription {
         if files.is_empty() {
-            return Vec::new();
+            return BatchTranscription::default();
         }
         let cwd = std::env::current_dir().ok();
         let abs = |p: &Path| -> PathBuf {
@@ -379,13 +388,20 @@ impl AsrEngine for WhisperAsr {
         let parent = files[0].parent().unwrap_or(Path::new(".")).to_path_buf();
         let out_dir = abs(&parent).join("wsp_qc");
         let _ = std::fs::remove_dir_all(&out_dir);
-        if std::fs::create_dir_all(&out_dir).is_err() {
-            return files.iter().map(|_| None).collect();
+        if let Err(e) = std::fs::create_dir_all(&out_dir) {
+            return BatchTranscription::all_failed(
+                files.len(),
+                format!("whisper: не создать каталог {}: {e}", out_dir.display()),
+            );
         }
         let list = out_dir.join("files.txt");
         let body = files.iter().map(|f| abs(f).to_string_lossy().to_string()).collect::<Vec<_>>().join("\r\n");
-        if std::fs::write(&list, body).is_err() {
-            return files.iter().map(|_| None).collect();
+        if let Err(e) = std::fs::write(&list, body) {
+            let _ = std::fs::remove_dir_all(&out_dir);
+            return BatchTranscription::all_failed(
+                files.len(),
+                format!("whisper: не записать список файлов {}: {e}", list.display()),
+            );
         }
         let mut cmd = Command::new(abs(&self.bin));
         cmd.arg(&list)
@@ -427,11 +443,25 @@ impl AsrEngine for WhisperAsr {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(0x08000000);
         }
-        let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
-        if !ok {
+        let output = match cmd.output() {
+            Ok(o) => o,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&out_dir);
+                return BatchTranscription::all_failed(
+                    files.len(),
+                    format!("whisper: не запустить {}: {e}", abs(&self.bin).display()),
+                );
+            }
+        };
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stdout = String::from_utf8_lossy(&output.stdout);
             let _ = std::fs::remove_dir_all(&out_dir);
-            if self.device == "cuda" {
-                eprintln!("[whisper] CUDA failed for transcribe_many (QC), falling back to CPU/int8");
+            if self.device == "cuda" && self.allow_cpu_fallback {
+                eprintln!(
+                    "[whisper] CUDA failed for transcribe_many (QC), falling back to CPU/int8: {}",
+                    stderr.trim()
+                );
                 let mut fb = self.clone();
                 fb.device = "cpu".into();
                 if matches!(fb.compute.as_str(), "float16" | "bfloat16" | "int8_float16" | "int8_bfloat16") {
@@ -439,7 +469,15 @@ impl AsrEngine for WhisperAsr {
                 }
                 return fb.transcribe_many(files, lang);
             }
-            return files.iter().map(|_| None).collect();
+            let mut tail: Vec<&str> = stderr.lines().chain(stdout.lines()).rev().take(8).collect();
+            tail.reverse();
+            let err = format!(
+                "whisper пакет (код {:?}): {}",
+                output.status.code(),
+                if tail.is_empty() { "без вывода".to_string() } else { tail.join(" | ") }
+            );
+            eprintln!("[whisper] transcribe_many: {err}");
+            return BatchTranscription::all_failed(files.len(), err);
         }
 
         let out: Vec<Option<String>> = files
@@ -453,7 +491,21 @@ impl AsrEngine for WhisperAsr {
             })
             .collect();
         let _ = std::fs::remove_dir_all(&out_dir);
-        out
+        let failed = out.iter().filter(|x| x.is_none()).count();
+        let error = if failed > 0 {
+            let first = files
+                .iter()
+                .zip(out.iter())
+                .find(|(_, r)| r.is_none())
+                .map(|(f, _)| f.display().to_string())
+                .unwrap_or_else(|| "?".to_string());
+            let msg = format!("whisper: нет/битый JSON для {failed} из {} файлов (первый: {first})", files.len());
+            eprintln!("[whisper] transcribe_many: {msg}");
+            Some(msg)
+        } else {
+            None
+        };
+        BatchTranscription { items: out, error, failed }
     }
 
     /// Per-speaker: whole-clip ОДИН прогон (сабпроцесс дорогой на старт), затем слова раскладываем по

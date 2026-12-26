@@ -93,12 +93,22 @@ pub const STRICT_SPEED_MAX: f64 = 1.35;
 pub const SHORT_SLOT: f64 = 1.5;
 pub const SHORT_SLOT_CAP: f64 = 1.30;
 
+/// Допуск «фраза попала в тайминг» для Natural: 5% от целевой длительности, но не меньше 40 мс
+/// и не больше 150 мс (короткие фразы не дёргаем из-за миллисекунд, длинные — из-за долей секунды).
+pub const NATURAL_FIT_TOLERANCE: f64 = 0.05;
+pub const NATURAL_TOL_MIN_SECS: f64 = 0.04;
+pub const NATURAL_TOL_MAX_SECS: f64 = 0.15;
+/// Предел замедления Natural при подгонке к длительности реплики (0.85 = максимум ~1.176× растяжения).
+pub const NATURAL_MAX_SLOW: f64 = 0.85;
+
 /// Единая политика подгонки длительности и темпа фразы дубляжа.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TimingMode {
-    /// Естественный (рекомендуется): адаптация темпа TTS (0.85–1.25×, если движок поддерживает),
-    /// свободный хвост `room` до следующей реплики и жёсткий потолок `atempo` (`max_stretch`, `1.30×` на коротких).
+    /// Естественный (рекомендуется): цель — длительность оригинальной реплики; в пределах допуска
+    /// файл не трогаем. Свободный хвост `room` — только жёсткая граница/запас, а не цель растяжения.
+    /// Ускорение — до `max_stretch` (1.30× на коротких), если не влезает; экстренное ускорение сверх
+    /// cap допускается лишь чтобы не выйти за `room`. Замедление — не ниже `NATURAL_MAX_SLOW`.
     #[default]
     Natural,
     /// Строгий синхрон: точные границы реплики (`end - start - lead_in`) и ускорение до `4.0×`.
@@ -149,8 +159,9 @@ pub struct FitRules {
     pub max_stretch: f64,
 }
 
-/// Слот фразы: `room` — от начала укладки до начала следующей реплики, `target` — во что фраза
-/// укладывается, `cap` — штатный предел ускорения для этого слота.
+/// Слот фразы: `room` — жёсткая граница от начала укладки до начала следующей реплики на своей
+/// дорожке, `target` — целевая длительность (для Natural/Strict — длительность реплики, для Free —
+/// весь room), `cap` — штатный предел ускорения для этого слота.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Slot {
     pub room: f64,
@@ -164,7 +175,9 @@ pub fn slot(seg_start: f64, seg_end: f64, at: f64, next_start: f64, rules: &FitR
     let room = (next_start - at).max(MIN_SLOT);
     let target = match rules.mode {
         TimingMode::Strict => (seg_end - seg_start).max(MIN_SLOT),
-        TimingMode::Natural | TimingMode::Free => room,
+        // Natural целится в длительность самой реплики, но никогда не дальше жёсткой границы room.
+        TimingMode::Natural => (seg_end - seg_start).max(MIN_SLOT).min(room),
+        TimingMode::Free => room,
     };
     let cap = match rules.mode {
         TimingMode::Free => 1.0,
@@ -180,6 +193,78 @@ pub fn slot(seg_start: f64, seg_end: f64, at: f64, next_start: f64, rules: &FitR
     Slot { room, target, cap }
 }
 
+/// Абсолютный допуск «фраза попала в тайминг» для Natural при целевой длительности `target`.
+pub fn natural_tolerance(target: f64) -> f64 {
+    (target.abs() * NATURAL_FIT_TOLERANCE).clamp(NATURAL_TOL_MIN_SECS, NATURAL_TOL_MAX_SECS)
+}
+
+/// Решение по подгонке одной фразы в Natural.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum NaturalFitAction {
+    /// Длительность в допуске и не выходит за room — файл не трогаем.
+    Untouched,
+    /// Реальное превышение тайминга: сначала попробовать сжать внутренние паузы, затем пересчитать.
+    SqueezePauses,
+    /// Применить atempo с `factor` (>1 — ускорить, <1 — замедлить). `emergency` — ускорение выше
+    /// штатного cap, разрешённое только чтобы не выйти за жёсткую границу room.
+    Atempo { factor: f64, emergency: bool },
+}
+
+/// Решение Natural для текущей длительности `actual` (сырой TTS или уже сжатый по паузам).
+///
+/// - `target` — длительность оригинальной реплики; `room` — жёсткая граница до следующей фразы на
+///   той же дорожке;
+/// - в пределах допуска от target и `<= room` — не трогаем (свободный хвост остаётся тишиной);
+/// - длиннее допуска — ускоряем к target, но не выше cap; если не влезаем в room — экстренно
+///   ускоряем до room (вариант A: соседняя фраза не сдвигается и не перекрывается);
+/// - короче допуска — замедляем к target, но не ниже `max_slow`.
+pub fn plan_natural_fit(
+    actual: f64,
+    target: f64,
+    room: f64,
+    cap: f64,
+    max_slow: f64,
+    pause_squeeze: bool,
+    already_squeezed: bool,
+) -> NaturalFitAction {
+    let room = room.max(MIN_SLOT);
+    let target = target.max(MIN_SLOT).min(room);
+    if actual <= 0.05 {
+        return NaturalFitAction::Untouched;
+    }
+    let tol = natural_tolerance(target);
+    if actual >= target - tol && actual <= target + tol && actual <= room + 1e-9 {
+        return NaturalFitAction::Untouched;
+    }
+    if actual > target + tol {
+        if pause_squeeze && !already_squeezed && actual > target * 1.02 {
+            return NaturalFitAction::SqueezePauses;
+        }
+        let needed_factor = actual / target;
+        if needed_factor <= cap + 1e-9 {
+            return NaturalFitAction::Atempo { factor: needed_factor.max(max_slow), emergency: false };
+        }
+        let capped_out = actual / cap;
+        if capped_out <= room + 1e-9 {
+            return NaturalFitAction::Atempo { factor: cap.max(max_slow), emergency: false };
+        }
+        // Вариант A: даже cap не укладывает в room — ускоряем ровно до room.
+        let factor = (actual / room).max(max_slow);
+        return NaturalFitAction::Atempo { factor, emergency: factor > cap + 1e-9 };
+    }
+    // Чуть длиннее target, но в пределах допуска: если мешает только граница room — поджимаем до неё.
+    if actual > room + 1e-9 {
+        let factor = (actual / room).max(max_slow);
+        return NaturalFitAction::Atempo { factor, emergency: factor > cap + 1e-9 };
+    }
+    if actual < target - tol {
+        let ratio = actual / target;
+        let factor = ratio.max(max_slow);
+        return NaturalFitAction::Atempo { factor, emergency: false };
+    }
+    NaturalFitAction::Untouched
+}
+
 /// Во сколько раз клип длиннее слота.
 pub fn needed(raw_secs: f64, target: f64) -> f64 {
     if target > 0.05 {
@@ -189,8 +274,9 @@ pub fn needed(raw_secs: f64, target: f64) -> f64 {
     }
 }
 
-/// Кап, с которым рендер реально подгоняет клип:
-/// - `Natural`: жёсткий честный потолок `cap` (без скрытых эскалаций);
+/// Кап, с которым рендер подгоняет клип:
+/// - `Natural`: штатный потолок `cap`; экстренное ускорение сверх него допускается только чтобы
+///   не выйти за жёсткую границу `room` (см. [`plan_natural_fit`]);
 /// - `Strict`: сколько нужно для попадания в границы реплики, до `CAP_STRICT`;
 /// - `Free`: `1.0` (100% чистый выход TTS без `atempo`).
 pub fn eff_cap(cap: f64, needed: f64, _drift: f64, rules: &FitRules) -> f64 {
@@ -201,7 +287,8 @@ pub fn eff_cap(cap: f64, needed: f64, _drift: f64, rules: &FitRules) -> f64 {
     }
 }
 
-/// Потолок `eff_cap`: сильнее рендер не ускорит клип никогда.
+/// Штатный потолок `eff_cap`: выше него рендер ускоряет только экстренно (Natural — чтобы уложиться
+/// в жёсткую границу room; Strict — до `CAP_STRICT`).
 pub fn cap_ceiling(cap: f64, drift: f64, rules: &FitRules) -> f64 {
     eff_cap(cap, f64::INFINITY, drift, rules)
 }
@@ -316,9 +403,14 @@ mod tests {
 
     #[test]
     fn slot_follows_the_timing_mode() {
-        // Natural uses room and keeps hard max_stretch ceiling.
+        // Natural targets the original phrase duration and keeps room as a hard boundary (not target).
         let s = slot(1.0, 2.0, 1.2, 4.0, &NATURAL);
-        assert!((s.room - 2.8).abs() < 1e-9 && (s.target - 2.8).abs() < 1e-9 && s.cap == 1.25);
+        assert!((s.room - 2.8).abs() < 1e-9 && (s.target - 1.0).abs() < 1e-9 && s.cap == SHORT_SLOT_CAP);
+        let long_nat = slot(1.0, 3.0, 1.2, 6.0, &NATURAL);
+        assert!((long_nat.room - 4.8).abs() < 1e-9 && (long_nat.target - 2.0).abs() < 1e-9 && long_nat.cap == 1.25);
+        // target never exceeds the hard room boundary
+        let tight_nat = slot(1.0, 5.0, 1.0, 2.5, &NATURAL);
+        assert!((tight_nat.room - 1.5).abs() < 1e-9 && (tight_nat.target - 1.5).abs() < 1e-9);
         let short_nat = slot(1.0, 2.0, 1.0, 2.0, &NATURAL);
         assert!((short_nat.target - 1.0).abs() < 1e-9 && short_nat.cap == SHORT_SLOT_CAP);
 
@@ -391,5 +483,98 @@ mod tests {
         assert_eq!(char_budget(0.01, 14.0), Some(MIN_BUDGET));
         assert_eq!(char_budget(0.0, 14.0), None);
         assert_eq!(char_budget(-1.0, 14.0), None);
+    }
+
+    #[test]
+    fn natural_tolerance_is_5_percent_with_absolute_limits() {
+        assert!((natural_tolerance(0.1) - 0.04).abs() < 1e-9);
+        assert!((natural_tolerance(2.0) - 0.10).abs() < 1e-9);
+        assert!((natural_tolerance(10.0) - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn natural_fit_does_not_stretch_phrase_into_free_tail() {
+        // target=2.0, room=5.0, raw=2.0 — идеально попала в тайминг, хвост не трогаем.
+        assert_eq!(plan_natural_fit(2.0, 2.0, 5.0, 1.25, 0.85, true, false), NaturalFitAction::Untouched);
+        // В пределах 5% (2.08 <= 2.10) и <= room — тоже не трогаем.
+        assert_eq!(plan_natural_fit(2.08, 2.0, 5.0, 1.25, 0.85, true, false), NaturalFitAction::Untouched);
+        // Короче на 2.5% — в допуске, не замедляем.
+        assert_eq!(plan_natural_fit(1.95, 2.0, 5.0, 1.25, 0.85, true, false), NaturalFitAction::Untouched);
+    }
+
+    #[test]
+    fn natural_fit_respects_room_inside_tolerance() {
+        // 2.08 в допуске target, но room=2.0 — обязаны поджать до room, не сдвигая соседа.
+        match plan_natural_fit(2.08, 2.0, 2.0, 1.25, 0.85, true, false) {
+            NaturalFitAction::Atempo { factor, emergency } => {
+                assert!((factor - 1.04).abs() < 1e-9, "factor={factor}");
+                assert!(!emergency);
+            }
+            other => panic!("expected Atempo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn natural_fit_speeds_up_only_when_longer_than_target() {
+        // Вне допуска — сначала сжимаем паузы, затем ускоряем к target.
+        assert_eq!(
+            plan_natural_fit(2.5, 2.0, 5.0, 1.25, 0.85, true, false),
+            NaturalFitAction::SqueezePauses
+        );
+        match plan_natural_fit(2.5, 2.0, 5.0, 1.25, 0.85, true, true) {
+            NaturalFitAction::Atempo { factor, emergency } => {
+                assert!((factor - 1.25).abs() < 1e-9);
+                assert!(!emergency);
+            }
+            other => panic!("expected Atempo, got {other:?}"),
+        }
+        // Без сжатия пауз сразу atempo.
+        match plan_natural_fit(2.5, 2.0, 5.0, 1.25, 0.85, false, false) {
+            NaturalFitAction::Atempo { factor, emergency } => {
+                assert!((factor - 1.25).abs() < 1e-9);
+                assert!(!emergency);
+            }
+            other => panic!("expected Atempo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn natural_fit_uses_free_tail_after_cap_and_emergency_only_for_room() {
+        // 3.0/2.0 = 1.5 > cap 1.25; capped output 2.4 <= room 5.0 — без экстренного ускорения.
+        match plan_natural_fit(3.0, 2.0, 5.0, 1.25, 0.85, false, false) {
+            NaturalFitAction::Atempo { factor, emergency } => {
+                assert!((factor - 1.25).abs() < 1e-9);
+                assert!(!emergency);
+            }
+            other => panic!("expected Atempo, got {other:?}"),
+        }
+        // 7.0/2.0 = 3.5 > cap; даже с cap 7.0/1.25 = 5.6 > room 5.0 -> экстренно до room.
+        match plan_natural_fit(7.0, 2.0, 5.0, 1.25, 0.85, false, false) {
+            NaturalFitAction::Atempo { factor, emergency } => {
+                assert!((factor - 1.4).abs() < 1e-9);
+                assert!(emergency);
+            }
+            other => panic!("expected emergency Atempo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn natural_fit_slows_down_short_phrase_with_max_slow_clamp() {
+        // 1.5/2.0 = 0.75 < 0.85 -> замедляем только до 0.85 (остаётся короче target).
+        match plan_natural_fit(1.5, 2.0, 5.0, 1.25, 0.85, true, false) {
+            NaturalFitAction::Atempo { factor, emergency } => {
+                assert!((factor - 0.85).abs() < 1e-9);
+                assert!(!emergency);
+            }
+            other => panic!("expected Atempo, got {other:?}"),
+        }
+        // 1.8/2.0 = 0.9 >= 0.85 -> замедляем ровно до target.
+        match plan_natural_fit(1.8, 2.0, 5.0, 1.25, 0.85, true, false) {
+            NaturalFitAction::Atempo { factor, emergency } => {
+                assert!((factor - 0.9).abs() < 1e-9);
+                assert!(!emergency);
+            }
+            other => panic!("expected Atempo, got {other:?}"),
+        }
     }
 }

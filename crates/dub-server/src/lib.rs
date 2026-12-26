@@ -101,6 +101,14 @@ pub fn shutdown_all_servers() {
 
 pub(crate) static PROJECT_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+static ASR_PROCESS_LOCK: Mutex<()> = Mutex::new(());
+
+/// Сериализует локальный ASR в QC: не более одного ASR-процесса/сервера одновременно.
+/// (JobQueue уже один воркер, но это дополнительно защищает от повторного/параллельного запуска.)
+pub fn lock_asr_process() -> std::sync::MutexGuard<'static, ()> {
+    ASR_PROCESS_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 static TITLE_HOOK: std::sync::RwLock<Option<Box<dyn Fn(&str) + Send + Sync>>> = std::sync::RwLock::new(None);
 
 /// Регистрация хука для обновления заголовка окна Tauri (вызывается из desktop/src-tauri).

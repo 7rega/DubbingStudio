@@ -833,7 +833,7 @@
       "strict": "Synchro stricte",
       "free": "Sans accélération",
       "recommended": "rec.",
-      "naturalHint": "Recommandé : vitesse TTS adaptative (si prise en charge), utilise la pause jusqu'à la réplique suivante et plafond strict atempo 1.25× (1.30× sur les courtes).",
+      "naturalHint": "Recommandé : cible la durée de la réplique elle-même ; dans la tolérance (±5 %) elle reste intacte et la pause finale n'est qu'une marge. Accélération jusqu'à 1.25× (1.30× sur les courtes), ralentissement jusqu'à 0.85×.",
       "strictHint": "Limites exactes du sous-titre : autorise atempo jusqu'à 4.0× pour respecter le timecode (peut sonner rapide sur les phrases denses).",
       "freeHint": "Sortie TTS 100% pure : sans adaptation de vitesse, sans compression des pauses et sans atempo (décalage possible).",
       "engineNote": "La vitesse TTS native s'applique à Higgs server ; sur Drama 3, seule la politique de créneau et d'atempo s'applique."

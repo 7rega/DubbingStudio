@@ -864,7 +864,7 @@
       "strict": "Strict sync",
       "free": "No speedup",
       "recommended": "rec.",
-      "naturalHint": "Recommended: adaptive TTS speed (when supported), uses trailing pause up to the next line, and enforces a hard 1.25× atempo ceiling (1.30× for short lines).",
+      "naturalHint": "Recommended: targets the line's own duration; lines within tolerance (±5%) are left untouched and trailing pauses are only headroom. Speedup up to 1.25× (1.30× for short lines), slowdown down to 0.85×.",
       "strictHint": "Exact subtitle bounds: allows atempo speedup up to 4.0× to lock timing strictly (dense lines may sound fast).",
       "freeHint": "100% pure TTS output: no speed adaptation, no pause compression, and no atempo stretching (lines may shift on dense dialogue).",
       "engineNote": "Native TTS speed applies to Higgs server; on Drama 3 only the slot and atempo policy apply."

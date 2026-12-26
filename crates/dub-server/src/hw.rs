@@ -120,6 +120,22 @@ pub fn total_vram() -> u64 {
         .map_or(0, |m| m.total)
 }
 
+/// Свободная и полная VRAM карты 0, байт; None — карты нет или NVML недоступен.
+/// Нужна для ожидания реального освобождения видеопамяти перед запуском GPU-ASR на сайдкар-сервере.
+pub fn vram_info() -> Option<(u64, u64)> {
+    let mut ng = nvml().lock().unwrap_or_else(|e| e.into_inner());
+    if ng.is_none() {
+        *ng = match Nvml::init() {
+            Ok(n) => Some(n),
+            Err(_) => return None,
+        };
+    }
+    let n = ng.as_ref()?;
+    let d = n.device_by_index(0).ok()?;
+    let m = d.memory_info().ok()?;
+    Some((m.free, m.total))
+}
+
 pub const CUDA13_DRIVER: u32 = 580;
 pub const CUDA13_OLDEST: (u32, u32) = (7, 5);
 const CUDA13_DRIVER_API: u32 = 13_000;
