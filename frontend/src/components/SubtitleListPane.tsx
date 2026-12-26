@@ -3,6 +3,7 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import {
+  AlertTriangle,
   ArrowRight,
   Check,
   ChevronDown,
@@ -232,6 +233,7 @@ const SubtitleCard = memo(function SubtitleCard({
     onSplitAtTextCursor(seg, textarea);
   };
 
+  const qcAsrWarn = typeof seg.extra?.qc_asr_warn === "string" && seg.extra.qc_asr_warn.trim() ? seg.extra.qc_asr_warn.trim() : null;
   return (
     <div
       data-seg-id={seg.id}
@@ -257,6 +259,18 @@ const SubtitleCard = memo(function SubtitleCard({
           >
             #{idx + 1}
           </span>
+          {qcAsrWarn && (
+            <span
+              className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-400/50 shrink-0"
+              title={t("qc.asrWarnTip", {
+                reason: qcAsrWarn,
+                defaultValue: `ASR QC не подтвердил озвучку (${qcAsrWarn}) — проверьте фразу`,
+              })}
+            >
+              <AlertTriangle size={10} className="shrink-0" />
+              <span>ASR</span>
+            </span>
+          )}
           <button
             type="button"
             onClick={(e) => {
@@ -600,6 +614,14 @@ const SubtitleTableRow = memo(function SubtitleTableRow({
       {!seg.dirty && Boolean(seg.ckpt) && (
         <span title="Озвучено" className="inline-flex items-center">
           <Check size={11} className="text-emerald-400 shrink-0" strokeWidth={2.5} />
+        </span>
+      )}
+      {typeof seg.extra?.qc_asr_warn === "string" && seg.extra.qc_asr_warn.trim() && (
+        <span
+          className="inline-flex items-center shrink-0 text-amber-300"
+          title={`ASR QC: ${seg.extra.qc_asr_warn.trim()}`}
+        >
+          <AlertTriangle size={11} strokeWidth={2.2} />
         </span>
       )}
       <span className="mono text-[9.5px] shrink-0 opacity-60 w-11 tabnum">{fmtT(seg.start)}</span>

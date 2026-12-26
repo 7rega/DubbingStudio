@@ -118,6 +118,37 @@ pub(crate) fn checkpoint_segment(dir: &Path, seg_id: &str, ckpt: &str) {
     }
 }
 
+/// Атомарно выставить или сбросить предупреждение `s.extra["qc_asr_warn"]` после проверки ASR QC.
+pub(crate) fn checkpoint_qc_asr_warn(dir: &Path, seg_id: &str, warn: Option<&str>) {
+    let Ok(_guard) = crate::PROJECT_WRITE_LOCK.lock() else { return; };
+    let proj_path = dir.join("project.json");
+    let Ok(text) = std::fs::read_to_string(&proj_path) else { return; };
+    let Ok(mut cur) = dub_core::Project::from_json(&text) else { return; };
+    if let Some(s) = cur.segments.iter_mut().find(|s| s.id == seg_id) {
+        match warn {
+            Some(reason) => {
+                s.extra.insert("qc_asr_warn".to_string(), json!(reason));
+            }
+            None => {
+                if s.extra.remove("qc_asr_warn").is_none() {
+                    return;
+                }
+            }
+        }
+        let _ = crate::save_project_unlocked(dir, &cur);
+    }
+}
+
+/// Детерминированный 64-битный FNV-1a хэш для ASCII-безопасных имён кэш-файлов на Windows.
+fn fnv1a_hex(s: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in s.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
 pub type Progress<'a> = dyn Fn(Value) + Send + Sync + 'a;
 
 fn emit(progress: &Progress, stage: &str, msg: &str) {
@@ -538,7 +569,6 @@ fn synth_unit_with_retries(
     base_temp: f64,
     base_ras_rep: &str,
     spk_seed_base: u64,
-    speech_rate_on: bool,
     rate_ratio: f64,
     min_timeout_secs: u64,
     max_tokens_opt: Option<u32>,
@@ -596,7 +626,7 @@ fn synth_unit_with_retries(
         let vc_to = Duration::from_secs(((expected_dur * 8.0).ceil() as u64).max(min_timeout_secs));
         let (samples, sr) = if let Some(srv_arc) = audiocpp_srv {
             let srv = srv_arc.lock().unwrap();
-            let speed = if speech_rate_on && rate_ratio > 0.5 && rate_ratio < 2.0 {
+            let speed = if (rate_ratio - 1.0).abs() > 0.01 && rate_ratio > 0.5 && rate_ratio < 2.0 {
                 Some(rate_ratio as f32)
             } else {
                 None
@@ -1311,26 +1341,30 @@ pub fn smart_word_bounds(
         return None;
     }
 
+    // Ищем границы доступного свободного пространства слева и справа среди ВСЕХ соседних реплик
+    // (включая реплики того же спикера, чтобы не захватить соседнюю фразу без обновления ref_text).
+    let mut left_limit = 0.0f64;
+    let mut right_limit = f64::MAX;
+    for (_, o) in segs {
+        if o.id == s.id {
+            continue;
+        }
+        if o.start < ws && o.end > ws {
+            left_limit = ws;
+        } else if o.end <= ws && o.end > left_limit {
+            left_limit = o.end;
+        }
+        if o.start < we && o.end > we {
+            right_limit = we;
+        } else if o.start >= we && o.start < right_limit {
+            right_limit = o.start;
+        }
+    }
+
     // Контекстный охват коротких фраз (< 1.0с): адаптивно расширяем границы наружу в тишину
-    // оригинальной дорожки до 1.0-1.1с, не задевая речь других персонажей.
+    // оригинальной дорожки до 1.0-1.1с, не задевая никакие соседние реплики.
     if dur < 1.0 {
         let needed = 1.0 - dur;
-
-        // Ищем границы доступного свободного пространства слева и справа
-        let mut left_limit = 0.0f64;
-        let mut right_limit = f64::MAX;
-
-        for (_, o) in segs {
-            let ospk = o.speaker.as_deref().unwrap_or("0");
-            if ospk != key {
-                if o.end <= ws && o.end > left_limit {
-                    left_limit = o.end;
-                }
-                if o.start >= we && o.start < right_limit {
-                    right_limit = o.start;
-                }
-            }
-        }
 
         let max_left_pad = (ws - left_limit).max(0.0);
         let max_right_pad = (right_limit - we).max(0.0);
@@ -1339,7 +1373,7 @@ pub fn smart_word_bounds(
         let mut pad_l = half.min(max_left_pad);
         let mut pad_r = half.min(max_right_pad);
 
-        // Если с одной стороны места не хватает (например, начало файла или близко чужой голос),
+        // Если с одной стороны места не хватает (например, начало файла или близко соседняя реплика),
         // компенсируем недостающее расширение за счет противоположной свободной стороны:
         if pad_l < half {
             let deficit = half - pad_l;
@@ -1378,11 +1412,43 @@ pub fn smart_word_bounds(
     Some((ws, trim_end, text))
 }
 
-/// Похожесть ожидаемого перевода и услышанного ASR: нормализация (lowercase, ё→е, только буквы/цифры)
-/// + доля общих слов от максимума. Мягкая метрика: ловим «совсем не то/тишину», не орфографию.
-fn qc_similarity(expected: &str, heard: &str) -> f64 {
+/// Расстояние Левенштейна по произвольному срезу токенов (слова или символы для CJK).
+fn levenshtein<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr: Vec<usize> = vec![0; b.len() + 1];
+    for (i, ai) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, bj) in b.iter().enumerate() {
+            let cost = usize::from(ai != bj);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn is_unspaced_script(lang: &str, text: &str) -> bool {
+    let lc = lang.split(['-', '_']).next().unwrap_or(lang).to_ascii_lowercase();
+    matches!(lc.as_str(), "zh" | "yue" | "ja" | "ko" | "th" | "lo" | "km" | "my")
+        || text.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF))
+}
+
+/// Проверка озвученного текста относительно ожидаемого перевода (ASR QC).
+/// Возвращает `None`, если фраза подтверждена, или короткую причину брака:
+/// - `"низкое совпадение"` (WER > 0.65 или CER > 0.60 для CJK);
+/// - `"обрыв конца"` (последнее слово / его префикс отсутствует в хвосте при заметно более коротком ASR);
+/// - `"повтор/вой"` (на коротком междометии услышанное кратно длиннее ожидания).
+fn qc_check_text(expected: &str, heard: &str, tgt_lang: &str) -> Option<&'static str> {
     let clean_expected = strip_higgs_tags(expected);
-    let norm = |s: &str| -> Vec<String> {
+    let norm_words = |s: &str| -> Vec<String> {
         s.to_lowercase()
             .replace('ё', "е")
             .chars()
@@ -1392,34 +1458,74 @@ fn qc_similarity(expected: &str, heard: &str) -> f64 {
             .map(|w| w.to_string())
             .collect()
     };
-    let a = norm(&clean_expected);
-    let b = norm(heard);
+    let a = norm_words(&clean_expected);
+    let b = norm_words(heard);
     if a.is_empty() && b.is_empty() {
-        return 1.0;
+        return None;
     }
-    // Односложный обрывок («При...», «Не»): точное словное сравнение даёт ложный брак на правильном
-    // синтезе («Пре-», «Ниии...») и жжёт пересинтезы. Сравниваем ПРЕФИКСЫ (3 буквы); совсем короткое
-    // (≤2 букв) с пустым ASR — «сомнительно» (0.5), не брак: VAD системно молчит на клипах <0.5с,
-    // а настоящую тишину ловит акустический префильтр (synth_defect).
-    if a.len() == 1 && a[0].chars().count() <= 6 {
+    if a.is_empty() {
+        return None;
+    }
+    // Короткое односложное слово/междометие («При...», «Не», «Ну»): префикс 3 буквы + защита от воя.
+    if !is_unspaced_script(tgt_lang, &clean_expected) && a.len() == 1 && a[0].chars().count() <= 6 {
         if b.is_empty() {
-            return if a[0].chars().count() <= 2 { 0.5 } else { 0.0 };
+            return if a[0].chars().count() <= 2 { None } else { Some("низкое совпадение") };
         }
-        // Вой-паттерн: услышанное кратно длиннее ожидания («Ну» -> «Нуууу…», «О,» -> «ОООО…») —
-        // префикс совпадает, но это артефакт, не речь.
         let total_b: usize = b.iter().map(|w| w.chars().count()).sum();
         if total_b > a[0].chars().count() * 3 + 4 {
-            return 0.0;
+            return Some("повтор/вой");
         }
         let ap: String = a[0].chars().take(3).collect();
-        return if b.iter().any(|w| w.starts_with(ap.as_str())) { 1.0 } else { 0.0 };
+        return if b.iter().any(|w| w.starts_with(ap.as_str())) {
+            None
+        } else {
+            Some("низкое совпадение")
+        };
     }
-    if a.is_empty() || b.is_empty() {
-        return 0.0;
+    if b.is_empty() {
+        return Some("низкое совпадение");
     }
-    let bs: std::collections::HashSet<&str> = b.iter().map(|s| s.as_str()).collect();
-    let hit = a.iter().filter(|w| bs.contains(w.as_str())).count();
-    hit as f64 / a.len().max(b.len()) as f64
+
+    // Для CJK / языков без пробелов используем посимвольный CER (Levenshtein).
+    if is_unspaced_script(tgt_lang, &clean_expected) {
+        let ac: Vec<char> = clean_expected.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+        let bc: Vec<char> = heard.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+        if ac.is_empty() {
+            return None;
+        }
+        let dist = levenshtein(&ac, &bc);
+        let cer = dist as f64 / ac.len().max(bc.len()).max(1) as f64;
+        if cer > 0.60 {
+            return Some("низкое совпадение");
+        }
+        if ac.len() >= 6 && bc.len() + 2 < ac.len() && ac[ac.len() - 2..] != bc[bc.len().saturating_sub(2)..] {
+            return Some("обрыв конца");
+        }
+        return None;
+    }
+
+    // Word-level WER (Levenshtein по словам) учитывает порядок, пропуски и повторы.
+    let dist = levenshtein(&a, &b);
+    let wer = dist as f64 / a.len().max(b.len()).max(1) as f64;
+    if wer > 0.65 {
+        return Some("низкое совпадение");
+    }
+
+    // Детект обрыва конца фразы: если в ожидании ≥3 слов, а услышано короче и последнее слово (или префикс 3 букв)
+    // не встречается в последних 2 услышанных словах.
+    if a.len() >= 3 && b.len() < a.len() {
+        let last = &a[a.len() - 1];
+        let lp: String = last.chars().take(3).collect();
+        if lp.chars().count() >= 2 {
+            let tail_start = b.len().saturating_sub(2);
+            let tail_match = b[tail_start..].iter().any(|w| w.starts_with(lp.as_str()));
+            if !tail_match {
+                return Some("обрыв конца");
+            }
+        }
+    }
+
+    None
 }
 
 /// Динамический размах фразы (дБ, peak↔trough покадрового RMS 25мс) — скалярный «скор чистоты» для
@@ -2182,49 +2288,41 @@ fn build_dub(
     // Альтернативные рефы спикеров (ступени 4-5 лестницы ретраев) — из того же скоринга/REF-QC,
     // что и main-рефы (alt_refs построены выше в build_speaker_refs).
     // QC-список синтезированных в этом прогоне фраз: (fi, индекс в placed, raw-wav, tgt-текст, спикер,
-    // room слота, путь fit-файла, ref_wav, ref_text) — после цикла сверяем транскрипцией и пересинтезируем несовпавшие.
-    let mut qc_list: Vec<(usize, usize, PathBuf, String, String, f64, PathBuf, PathBuf, Option<String>)> = Vec::new();
-    // Телеметрия укладки (#107): сколько сегментов пришлось растягивать выше капа (rate>1.25) и общий
-    // счётчик уложенных — для итоговой доли «слишком быстрого текста».
+    // target_slot, eff_cap, путь fit-файла, ref_wav, ref_text) — после цикла сверяем транскрипцией и пересинтезируем несовпавшие.
+    let mut qc_list: Vec<(usize, usize, PathBuf, String, String, f64, f64, PathBuf, PathBuf, Option<String>)> = Vec::new();
+    // Телеметрия укладки (#107): сколько сегментов превысили потолок режима.
     let mut fit_total = 0usize;
     let mut fit_over_cap = 0usize;
-    let mut drift_escalations = 0usize; // сегменты, где кап atempo эскалирован для догона синка (#116)
+    // Единое чтение настроек укладки и темпа перед циклом (не перечитываем active.json на каждом сегменте).
+    let loop_sel = crate::models::load_selection(&paths.models_root);
     // Multi-take: генерировать 3 дубля и выбирать лучший по близости к target-длительности.
-    let multitake_on = crate::models::load_selection(&paths.models_root)
+    let multitake_on = loop_sel
         .get("multitake")
         .and_then(|v| v.as_str())
         .map(|v| v == "1")
         .unwrap_or(false);
     // Pause Squeeze: умное сжатие межсловных пауз перед ускорением для сохранения естественного тембра.
-    let pause_squeeze_on = crate::models::load_selection(&paths.models_root)
+    let pause_squeeze_on = loop_sel
         .get("pause_squeeze_on")
         .and_then(|v| v.as_str())
         .map(|v| v != "0")
         .unwrap_or(true);
-    // Rubberband Time-Stretch: студийный алгоритм подгонки темпа речи (по умолчанию выкл -> стабильный atempo).
-    let rubberband_stretch_on = crate::models::load_selection(&paths.models_root)
-        .get("rubberband_stretch_on")
-        .and_then(|v| v.as_str())
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    if rubberband_stretch_on {
-        if !media::check_rubberband_support() {
-            return Err(
-                "Включен «Студийный time-stretch (Rubberband)», но используемый FFmpeg собран без librubberband. \
-                Отключите этот тумблер в настройках («Интонация и темп речи») или обновите сборку FFmpeg."
-                    .into()
-            );
-        }
-        emit(progress, "mix", "подгонка темпа: активен студийный Rubberband (smooth speech mode)");
-    }
-    // Speech Rate: динамическая адаптация темпа генерации нейросети под длину текста/слота.
-    let speech_rate_on = crate::models::load_selection(&paths.models_root)
-        .get("speech_rate_on")
-        .and_then(|v| v.as_str())
-        .map(|v| v != "0")
-        .unwrap_or(true);
+    // Единая политика подгонки хронометража и темпа (natural / strict / free).
+    let timing_mode = crate::models::timing_mode(&paths.models_root);
+    let fit_rules = dub_core::fit::FitRules {
+        mode: timing_mode,
+        max_stretch: paths.max_stretch,
+    };
+    let fit_cps = dub_core::fit::table_cps(&proj.tgt_lang);
+    let fit_passthrough = timing_mode == dub_core::fit::TimingMode::Free;
+    let effective_pause_squeeze = pause_squeeze_on && !fit_passthrough;
+    emit(progress, "mix", match timing_mode {
+        dub_core::fit::TimingMode::Natural => "подгонка хронометража: Естественный (жёсткий потолок atempo, свободный хвост room)",
+        dub_core::fit::TimingMode::Strict => "подгонка хронометража: Строгий синхрон (границы реплики, ускорение до x4.0)",
+        dub_core::fit::TimingMode::Free => "подгонка хронометража: Без ускорения (100% чистый выход TTS)",
+    });
     // UN Voice-Over Lead-in: вступление диктора с задержкой 0.6с после оригинала (правило «Золотой секунды»).
-    let vo_lead_in = crate::models::load_selection(&paths.models_root)
+    let vo_lead_in = loop_sel
         .get("vo_lead_in")
         .and_then(|v| v.as_str())
         .map(|v| v != "0")
@@ -2232,12 +2330,6 @@ fn build_dub(
     if voiceover && vo_lead_in {
         emit(progress, "mix", "закадр: UN Lead-in активен (оригинал звучит первым +0.6с)");
     }
-    // Scene Spatial Reverb: согласование пространственной акустики (Early Reflections).
-    let dub_reverb_match = crate::models::load_selection(&paths.models_root)
-        .get("dub_reverb_match")
-        .and_then(|v| v.as_str())
-        .map(|v| v != "0")
-        .unwrap_or(true);
     // Ручной контроль сэмплинга (Temperature): дефолт false (выкл -> динамический 0.18..0.32)
     let voice_manual_ctrl = crate::models::load_selection(&paths.models_root)
         .get("voice_manual_ctrl")
@@ -2495,53 +2587,91 @@ fn build_dub(
                     None
                 }
             } else {
-                // Кастомный голос из библиотеки (voices/<name>.wav/mp3, voices/cast/, или подкаталоги)
+                // Кастомный голос из библиотеки (voices/<name>.wav/mp3, voices/cast/, или подкаталоги).
+                // Кэшируем подготовленный WAV и расшифровку по голосу (а не по каждому сегменту sid),
+                // с проверкой сигнатуры (.meta), чтобы умная нарезка и ASR запускались только при изменении файла.
                 let voice_file = crate::voice_library::find_voice_file(&paths.voices_dir, v);
                 if let Some(vf) = voice_file {
-                    let out = wd.join(format!("ref_voice_{sid}.wav"));
-                    // Копируем во временный ASCII-файл, чтобы MinGW FFmpeg под Windows гарантированно открыл путь без сбоев кодировки
-                    let ext = vf.extension().and_then(|x| x.to_str()).unwrap_or("wav");
-                    let temp_in = wd.join(format!("temp_v_{sid}.{ext}"));
-                    let _ = std::fs::copy(&vf, &temp_in);
-                    let in_p = if temp_in.is_file() { &temp_in } else { &vf };
-                    let trim_ok = if smart_ref_on {
-                        media::trim_smart_ref_sr(in_p, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
-                    } else {
-                        media::trim(in_p, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
-                    };
-                    let _ = std::fs::remove_file(&temp_in);
-                    if trim_ok && out.is_file() {
-                        if smart_ref_on {
-                            let _ = media::clean_and_align_reference_wav_sr(&out, ref_sr);
-                        } else if !is_drama3 {
-                            let _ = media::align_wav_to_codec_frames(&out);
-                        }
-                        // Если включена умная нарезка, получаем точный текст среза через ASR,
-                        // исключая передачу огромного несоответствующего .txt файла в модель
-                        let txt_content = if smart_ref_on {
-                            let mut asr = crate::models::build_engine(&paths.asr);
-                            if let Ok(rsegs) = asr.transcribe(&out, "auto") {
-                                let t = rsegs
-                                    .iter()
-                                    .map(|s| s.text.trim())
-                                    .filter(|s| !s.is_empty())
-                                    .collect::<Vec<_>>()
-                                    .join(" ");
-                                if !t.is_empty() { Some(t) } else { None }
-                            } else {
-                                None
-                            }
-                        } else {
-                            crate::voice_library::find_voice_txt(&paths.voices_dir, v)
-                                .and_then(|tf| std::fs::read_to_string(&tf).ok())
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                        };
+                    let vhash = fnv1a_hex(v);
+                    let out = wd.join(format!("ref_voice_{vhash}.wav"));
+                    let meta_path = out.with_extension("meta");
+                    let txt_path = out.with_extension("txt");
+                    let meta = std::fs::metadata(&vf).ok();
+                    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let mtime = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let sig = format!(
+                        "{}|{len}|{mtime}|{:.2}|{ref_sr}|{smart_ref_on}",
+                        vf.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                        paths.ref_secs
+                    );
+                    let cache_hit = out.is_file()
+                        && std::fs::read_to_string(&meta_path).ok().as_deref() == Some(sig.as_str());
+                    if cache_hit {
+                        let txt_content = std::fs::read_to_string(&txt_path)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty());
                         let res = (out, txt_content);
                         custom_ref_cache.insert(cache_key, res.clone());
                         Some(res)
                     } else {
-                        None
+                        // Копируем во временный ASCII-файл, чтобы MinGW FFmpeg под Windows гарантированно открыл путь без сбоев кодировки
+                        let ext = vf.extension().and_then(|x| x.to_str()).unwrap_or("wav");
+                        let temp_in = wd.join(format!("temp_v_{vhash}.{ext}"));
+                        let _ = std::fs::copy(&vf, &temp_in);
+                        let in_p = if temp_in.is_file() { &temp_in } else { &vf };
+                        let src_dur = media::duration(in_p).unwrap_or(0.0);
+                        let trim_ok = if smart_ref_on {
+                            media::trim_smart_ref_sr(in_p, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
+                        } else {
+                            media::trim(in_p, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
+                        };
+                        let _ = std::fs::remove_file(&temp_in);
+                        if trim_ok && out.is_file() {
+                            if smart_ref_on {
+                                let _ = media::clean_and_align_reference_wav_sr(&out, ref_sr);
+                            } else if !is_drama3 {
+                                let _ = media::align_wav_to_codec_frames(&out);
+                            }
+                            let sidecar_txt = crate::voice_library::find_voice_txt(&paths.voices_dir, v)
+                                .and_then(|tf| std::fs::read_to_string(&tf).ok())
+                                .map(|s| s.trim().to_string())
+                                .filter(|s| !s.is_empty());
+                            // Если клип не был существенно обрезан и рядом уже есть .txt — экономим дорогой вызов ASR "auto".
+                            let trimmed_short = src_dur > 0.0 && src_dur > paths.ref_secs + 0.1;
+                            let txt_content = if smart_ref_on && (trimmed_short || sidecar_txt.is_none()) {
+                                let mut asr = crate::models::build_engine(&paths.asr);
+                                if let Ok(rsegs) = asr.transcribe(&out, "auto") {
+                                    let t = rsegs
+                                        .iter()
+                                        .map(|s| s.text.trim())
+                                        .filter(|s| !s.is_empty())
+                                        .collect::<Vec<_>>()
+                                        .join(" ");
+                                    if !t.is_empty() { Some(t) } else { None }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                sidecar_txt
+                            };
+                            let _ = std::fs::write(&meta_path, &sig);
+                            if let Some(ref t) = txt_content {
+                                let _ = std::fs::write(&txt_path, t);
+                            } else {
+                                let _ = std::fs::remove_file(&txt_path);
+                            }
+                            let res = (out, txt_content);
+                            custom_ref_cache.insert(cache_key, res.clone());
+                            Some(res)
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
@@ -2655,14 +2785,9 @@ fn build_dub(
             };
             let expected_dur = (s.end - s.start).max(0.6);
 
-            // Динамическая адаптация темпа (Speech Rate): если текст плотный (>14 знаков/сек), понижаем
-            // температуру и зажимаем повторы, выговаривая текст собранно; если редкий — повышаем.
-            let rate_ratio = if speech_rate_on && expected_dur > 0.1 && tgt_chars > 0 {
-                let ideal_dur = (tgt_chars as f64) / 14.0;
-                (ideal_dur / expected_dur).clamp(0.70, 1.40)
-            } else {
-                1.0
-            };
+            // Динамическая адаптация темпа по реальному языковому темпу (`table_cps`):
+            // в режиме `Free` всегда 1.0 (100% чистый выход TTS).
+            let rate_ratio = dub_core::fit::tts_speed(tgt_chars, expected_dur, fit_cps, timing_mode);
             let base_temp = if let Some(ct) = custom_temp {
                 // Если фраза сохранила высокую температуру от audio.cpp (>0.50), для DLL мягко откатываем к безопасному 0.20
                 let ct_eff = if ct > 0.50 { 0.20 } else { ct };
@@ -2742,7 +2867,6 @@ fn build_dub(
                     base_temp,
                     base_ras_rep,
                     spk_seed_base,
-                    speech_rate_on,
                     rate_ratio,
                     min_timeout_secs,
                     unit_max_tok,
@@ -2825,12 +2949,13 @@ fn build_dub(
             }
             found
         };
-        let room = (nxt - at).max(0.3);
+        let slot_info = dub_core::fit::slot(onset, s.end, at, nxt, &fit_rules);
+        let target_slot = slot_info.target;
 
         // ── MULTI-TAKE: адаптивный отбор дублей ──
         if multitake_on && need_synth && !kept_original && !cloud_tts_on && (engine.is_some() || audiocpp_srv.is_some()) {
             let raw_dur = media::duration(&raw).unwrap_or(0.0);
-            let target = if speech_rate_on { ((s.end - s.start) - lead_in).max(0.3) } else { room };
+            let target = target_slot;
             let tgt = s.tgt_text.trim();
             let mut best_path = raw.clone();
             let mut best_score = (raw_dur - target).abs();
@@ -2903,7 +3028,7 @@ fn build_dub(
                     let vc_to = Duration::from_secs((((s.end - s.start) * 8.0).ceil() as u64).max(min_timeout_secs));
                     let (samples, sr) = if let Some(ref srv_arc) = audiocpp_srv {
                         let srv = srv_arc.lock().unwrap();
-                        let speed = if take_i == 1 { Some(1.05) } else { Some(0.95) };
+                        let speed = if fit_passthrough { None } else if take_i == 1 { Some(1.05) } else { Some(0.95) };
                         let vr = if ref_wav_mt.is_file() { Some(ref_wav_mt.as_path()) } else { None };
                         let model_id = "higgs_audio_tts";
                         let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
@@ -2984,58 +3109,34 @@ fn build_dub(
             }
         }
 
-        // Целевая длительность слота: при ВКЛЮЧЕННОМ «Динамическом темпе речи» берем ТОЧНЫЕ границы
-        // данного субтитра с вычетом lead_in, чтобы фраза укладывалась ровно в свой прямоугольник.
-        // При ВЫКЛЮЧЕННОМ — используем дефолтное поведение (room от старта до старта следующего + защитные кап-лимиты).
-        let target_slot = if speech_rate_on {
-            ((s.end - s.start) - lead_in).max(0.3)
-        } else {
-            room
-        };
-
-        // Кап этого сегмента: если контроль длительности выключен (qc_duration=0), даем свободу (10.0)
-        let run_qc_duration = crate::models::load_selection(&paths.models_root)
-            .get("qc_duration")
-            .and_then(|v| v.as_str())
-            .map(|v| v != "0")
-            .unwrap_or(true);
-        let seg_cap = if !run_qc_duration {
-            10.0
-        } else if target_slot < 1.5 {
-            paths.max_stretch.max(1.30)
-        } else {
-            paths.max_stretch
-        };
-        // Дрейф-кап (#116, находка [4]): рассинхрон дороже темпа. Кап 1.25 при cursor-ripple копит сдвиг
-        // на плотном диалоге — фразы всё позже. Если дубль уже отстал (cursors[lane] > s.start), эскалируем кап
-        // до нужного, чтобы догнать слот (потолок 2.0), ценой временной спешки.
+        // Единый расчёт слота и потолка через dub_core::fit:
+        // - Natural: свободный хвост `room`, жёсткий потолок `max_stretch` (1.30x для < 1.5с), без скрытой эскалации;
+        // - Strict: точные границы реплики (`s.end - onset`), до `4.0x`;
+        // - Free: 100% чистый выход TTS (без сжатия пауз и без `atempo`).
         let drift = (cursors[lane] - s.start).max(0.0);
         let raw_dur = media::duration(&raw).unwrap_or(0.0);
-        let needed = if target_slot > 0.05 { raw_dur / target_slot } else { 1.0 };
-        // При включенном тумблере — прямое ускорение атемпо под точный размер субтитра (до 4.0x).
-        // При выключенном — дефолтные защитные ограничения (не быстрее 1.25x-1.30x, либо до 2.0x при дрейфе).
-        let eff_cap = if speech_rate_on {
-            seg_cap.max(needed).min(4.0)
-        } else if drift > 0.6 {
-            seg_cap.max(needed).min(2.0)
-        } else {
-            seg_cap
-        };
-        if drift > 0.6 && eff_cap > seg_cap {
-            drift_escalations += 1;
-        }
-        // Телеметрия укладки (#107): needed>eff_cap -> дубль не влезает даже с (эскалированным) капом,
-        // текст пойдёт быстрее нормы. raw_dur==0 (сбой duration) -> сегмент не считаем в статистику.
+        let needed = dub_core::fit::needed(raw_dur, target_slot);
+        let eff_cap = dub_core::fit::eff_cap(slot_info.cap, needed, drift, &fit_rules);
+        // Телеметрия укладки (#107): honest check against the active mode's ceiling.
         if raw_dur > 0.0 {
             fit_total += 1;
-            if needed > eff_cap {
+            if dub_core::fit::over(needed, eff_cap) {
                 fit_over_cap += 1;
-                emit(progress, "mix", &format!(
-                    "сегмент {fi}: нужно растянуть x{needed:.2} (слот {target_slot:.2}с), кап x{eff_cap:.2} — текст быстрее нормы"
-                ));
+                match timing_mode {
+                    dub_core::fit::TimingMode::Natural => emit(progress, "mix", &format!(
+                        "сегмент {fi}: не влезло в жёсткий лимит x{eff_cap:.2} (нужно x{needed:.2}, слот {target_slot:.2}с) — рекомендуется сократить текст"
+                    )),
+                    dub_core::fit::TimingMode::Strict => emit(progress, "mix", &format!(
+                        "сегмент {fi}: нужно растянуть x{needed:.2} (слот {target_slot:.2}с), кап x{eff_cap:.2} — текст быстрее нормы"
+                    )),
+                    dub_core::fit::TimingMode::Free => emit(progress, "mix", &format!(
+                        "сегмент {fi}: без ускорения (длиннее слота на {:.2}с) — возможен сдвиг",
+                        (raw_dur - target_slot).max(0.0)
+                    )),
+                }
             }
         }
-        let (fit, d) = fit_to_slot(&raw, target_slot, &fitp, eff_cap, pause_squeeze_on, rubberband_stretch_on)?;
+        let (fit, d) = fit_to_slot(&raw, target_slot, &fitp, eff_cap, effective_pause_squeeze, fit_passthrough)?;
         cursors[lane] = at + d;
         placed.push((at, fit, d, lane, seg_volume));
         // В QC — только реально синтезированное в этом прогоне (кэш уже проверялся в своём прогоне).
@@ -3051,18 +3152,23 @@ fn build_dub(
                 s.tgt_text.trim().to_string(),
                 s.speaker.clone().unwrap_or_else(|| "0".into()),
                 target_slot,
+                eff_cap,
                 fitp,
                 ref_wav.clone(),
                 ref_text.clone(),
             ));
         }
     }
-    // Итоговая доля «слишком быстрого текста» (#107) + дрейф-эскалации (#116).
+    // Итоговая доля сегментов выше капа текущего режима (#107).
     if fit_total > 0 {
         let frac = 100.0 * fit_over_cap as f64 / fit_total as f64;
-        let drift = if drift_escalations > 0 { format!(", догон синка на {drift_escalations}") } else { String::new() };
+        let label = match timing_mode {
+            dub_core::fit::TimingMode::Natural => "выше жёсткого лимита",
+            dub_core::fit::TimingMode::Strict => "выше капа",
+            dub_core::fit::TimingMode::Free => "длиннее слота (без ускорения)",
+        };
         emit(progress, "mix", &format!(
-            "укладка: {fit_over_cap}/{fit_total} сегментов выше капа ({frac:.0}%){drift}"
+            "укладка: {fit_over_cap}/{fit_total} сегментов {label} ({frac:.0}%)"
         ));
     }
     if emo_ref_composite_on && comp_stats.candidates_short > 0 {
@@ -3090,29 +3196,42 @@ fn build_dub(
         .map(|v| v == "1")
         .unwrap_or(false);
     if run_qc_asr && !qc_list.is_empty() {
-        emit(progress, "tts", &format!("QC: сверка {} фраз транскрипцией", qc_list.len()));
+        emit(progress, "tts", &format!("QC: сверка {} фраз транскрипцией (WER/CER + проверка обрыва)", qc_list.len()));
+        // На CPU можно держать один экземпляр ASR на обе проверки; на GPU обязательно выгружаем перед пересинтезом TTS.
+        let asr_on_cpu = crate::models::stage_backend(&paths.models_root, "asr_backend") == "cpu";
+        let mut cpu_asr_holder = if asr_on_cpu {
+            Some(crate::models::build_engine(&paths.asr))
+        } else {
+            None
+        };
         // `None` означает сбой пакетного ASR/отсутствующий JSON, а `Some("")` — честно
         // распознанную тишину. Первое нельзя считать браком TTS: иначе падение Whisper
-        // пересинтезирует весь ролик до трёх раз. Второе по-прежнему идёт в qc_similarity.
+        // пересинтезирует весь ролик до трёх раз. Второе по-прежнему идёт в qc_check_text.
         let (bad_idx, skipped) = {
             let mut bad_idx: Vec<usize> = Vec::new();
             let mut skipped = 0usize;
-            let mut qc_asr = crate::models::build_engine(&paths.asr);
+            let mut tmp_gpu_asr = if asr_on_cpu {
+                None
+            } else {
+                Some(crate::models::build_engine(&paths.asr))
+            };
+            let qc_asr = cpu_asr_holder.as_mut().or(tmp_gpu_asr.as_mut()).unwrap();
             let files: Vec<PathBuf> = qc_list.iter().map(|q| q.2.clone()).collect();
             let heard = qc_asr.transcribe_many(&files, &proj.tgt_lang);
             for (i, q) in qc_list.iter().enumerate() {
-                // Междометия НЕ пропускаем: вой «О,»->«ОООО…» жил именно на них (QC-скан R5b);
-                // ложные капризы ASR на коротких гасит префикс-режим qc_similarity (0.5 на пустом ASR).
                 let Some(h) = heard.get(i).and_then(|x| x.as_deref()) else {
                     skipped += 1;
                     continue;
                 };
-                if qc_similarity(&q.3, h) < 0.35 {
+                if let Some(reason) = qc_check_text(&q.3, h, &proj.tgt_lang) {
+                    emit(progress, "tts", &format!("QC: фраза #{} отклонена ({reason})", q.0 + 1));
                     bad_idx.push(i);
+                } else {
+                    checkpoint_qc_asr_warn(wd, &proj.segments[q.0].id, None);
                 }
             }
             (bad_idx, skipped)
-        }; // qc_asr дропается здесь, освобождая VRAM перед циклом синтеза Higgs
+        }; // tmp_gpu_asr дропается здесь, освобождая VRAM перед циклом пересинтеза TTS
         if skipped > 0 {
             emit(progress, "tts", &format!(
                 "⚠ QC: ASR не вернул результат для {skipped} фраз — пересинтез по ним пропущен"
@@ -3122,7 +3241,7 @@ fn build_dub(
             emit(progress, "tts", &format!("QC: {} фраз не совпали с переводом — пересинтез", bad_idx.len()));
             for &i in &bad_idx {
                 if engine_dead { break; } // движок мёртв — остальные QC не пересинтезируем
-                let (fi, pidx, raw, tgtq, spk, room, fitp, seg_rw, seg_rt) = &qc_list[i];
+                let (fi, pidx, raw, tgtq, spk, qc_target, qc_cap, fitp, seg_rw, seg_rt) = &qc_list[i];
                 let s = &proj.segments[*fi];
                 let custom_temp: Option<f64> = s.extra.get("temp")
                     .or_else(|| s.extra.get("temperature"))
@@ -3234,10 +3353,8 @@ fn build_dub(
                     }
                     let wav = AudiocppEngine::encode_wav(&smp, r, 1);
                     if std::fs::write(raw, &wav).is_ok() {
-                        // пере-fit в тот же слот и подмена в placed (позиция at не меняется, длит. обновляем).
-                        // Кап = потолок дрейфа (2.0): основной проход мог дрейф-капнуть этот сегмент выше
-                        // seg_cap; пересинтез с seg_cap дал бы более ДЛИННЫЙ дубль и порвал синк (#116 [6]).
-                        if let Ok((nf, nd)) = fit_to_slot(raw, *room, fitp, 2.0, pause_squeeze_on, rubberband_stretch_on) {
+                        // пере-fit в тот же слот с тем же target и eff_cap, что в основном проходе.
+                        if let Ok((nf, nd)) = fit_to_slot(raw, *qc_target, fitp, *qc_cap, effective_pause_squeeze, fit_passthrough) {
                             placed[*pidx].1 = nf;
                             placed[*pidx].2 = nd;
                             fixed = true;
@@ -3250,11 +3367,16 @@ fn build_dub(
                     emit(progress, "tts", &format!("⚠ QC: фраза #{} («{}») не удалось подтвердить — проверь фразу вручную", fi + 1, tgtq.chars().take(40).collect::<String>()));
                 }
             }
-            // финальная сверка пересинтезированных — честный отчёт в журнал
+            // финальная сверка пересинтезированных — честный отчёт в журнал + флаг qc_asr_warn в project.json
             let mut still = 0usize;
             let skipped_final = {
                 let mut skipped_final = 0usize;
-                let mut qc_asr = crate::models::build_engine(&paths.asr);
+                let mut tmp_gpu_asr = if asr_on_cpu {
+                    None
+                } else {
+                    Some(crate::models::build_engine(&paths.asr))
+                };
+                let qc_asr = cpu_asr_holder.as_mut().or(tmp_gpu_asr.as_mut()).unwrap();
                 let files2: Vec<PathBuf> = bad_idx.iter().map(|&i| qc_list[i].2.clone()).collect();
                 let heard2 = qc_asr.transcribe_many(&files2, &proj.tgt_lang);
                 for (j, &i) in bad_idx.iter().enumerate() {
@@ -3262,15 +3384,18 @@ fn build_dub(
                         skipped_final += 1;
                         continue;
                     };
-                    if qc_similarity(&qc_list[i].3, h) < 0.35 {
-                        // Отключён сброс на оригинальное аудио. Сгенерированный TTS-звук ВСЕГДА остаётся
-                        // на таймлайне, даже если QC (сверка через ASR) не подтвердил совпадение текста.
+                    let fi_seg = qc_list[i].0;
+                    if let Some(reason) = qc_check_text(&qc_list[i].3, h, &proj.tgt_lang) {
+                        // Отключён сброс на оригинальное аудио: помечаем фразу предупреждением для UI.
                         still += 1;
-                        emit(progress, "tts", &format!("⚠ QC: фраза #{} не совпадает с текстом перевода — оставлена сгенерированная озвучка", qc_list[i].0 + 1));
+                        checkpoint_qc_asr_warn(wd, &proj.segments[fi_seg].id, Some(reason));
+                        emit(progress, "tts", &format!("⚠ QC: фраза #{} ({reason}) — оставлена сгенерированная озвучка и добавлена метка проверки", fi_seg + 1));
+                    } else {
+                        checkpoint_qc_asr_warn(wd, &proj.segments[fi_seg].id, None);
                     }
                 }
                 skipped_final
-            }; // qc_asr дропается здесь, освобождая VRAM
+            }; // tmp_gpu_asr дропается здесь, освобождая VRAM
             if skipped_final > 0 {
                 emit(progress, "tts", &format!(
                     "⚠ QC: повторный ASR не вернул результат для {skipped_final} пересинтезированных фраз"
@@ -3307,17 +3432,8 @@ fn build_dub(
 
     // 5) timeline -> dub_vocals.wav. Возвращает фактические спаны укладки.
     emit(progress, "mix", "укладка дубляжа на таймлайн");
-    let dub_raw = wd.join("dub_vocals_raw.wav");
-    let laid_spans = timeline(&placed, total, &dub_raw)?;
     let dub = wd.join("dub_vocals.wav");
-    if dub_reverb_match {
-        emit(progress, "mix", "пространственная акустика (Early Reflections)");
-        if media::apply_spatial_reverb(&dub_raw, &dub).is_err() {
-            let _ = std::fs::copy(&dub_raw, &dub);
-        }
-    } else {
-        let _ = std::fs::copy(&dub_raw, &dub);
-    }
+    let laid_spans = timeline(&placed, total, &dub)?;
     // Речевые блоки для дакинга (#106) — из ФАКТИЧЕСКИХ спанов timeline (единый источник: с учётом
     // cursor-ripple и QC-пересинтеза), а не из onset'ов placed.
     let speech_blocks = build_speech_blocks(&laid_spans);
@@ -3603,7 +3719,7 @@ fn build_speech_blocks(spans: &[(f64, f64)]) -> Vec<media::SpeechBlock> {
 /// (растягивает). Замедление ограничено MIN_SLOW=0.85 (~15% растяжения), чтобы голос не тянулся
 /// неестественно. `cap` — потолок ускорения (считается у вызова: seg_cap + дрейф-эскалация).
 /// `pause_squeeze` — умное сжатие пауз перед применением time-stretch.
-/// `use_rubberband` — выбор движка (true: librubberband со сглаженными транзиентами, false: каскадный atempo).
+/// `passthrough` — режим «Без ускорения» (100% чистый выход TTS без сжатия пауз и без `atempo`).
 /// Возвращает путь уложенного файла И его фактическую длительность.
 fn fit_to_slot(
     seg_wav: &Path,
@@ -3611,10 +3727,10 @@ fn fit_to_slot(
     work_path: &Path,
     cap: f64,
     pause_squeeze: bool,
-    use_rubberband: bool,
+    passthrough: bool,
 ) -> Result<(PathBuf, f64), String> {
     let actual = media::duration(seg_wav)?;
-    if target_dur <= 0.05 || actual <= 0.05 {
+    if passthrough || target_dur <= 0.05 || actual <= 0.05 {
         if std::fs::copy(seg_wav, work_path).is_ok() {
             return Ok((work_path.to_path_buf(), actual.max(0.0)));
         }
@@ -3625,7 +3741,7 @@ fn fit_to_slot(
     // Если фраза не помещается (actual > target_dur) и включено сжатие пауз:
     let (cur_wav, actual_dur) = if pause_squeeze && actual > target_dur * 1.02 {
         let sq_path = work_path.with_extension("squeezed.wav");
-        if let Ok((p, sq_dur)) = media::squeeze_internal_pauses_wav(seg_wav, &sq_path, 40.0) {
+        if let Ok((p, sq_dur)) = media::squeeze_internal_pauses_wav(seg_wav, &sq_path, target_dur) {
             (p, sq_dur)
         } else {
             (seg_wav.to_path_buf(), actual)
@@ -3649,7 +3765,7 @@ fn fit_to_slot(
         }
         return Ok((seg_wav.to_path_buf(), actual));
     }
-    media::time_stretch(&cur_wav, work_path, factor, use_rubberband)?;
+    media::time_stretch(&cur_wav, work_path, factor)?;
     if cur_wav.as_path() != seg_wav {
         let _ = std::fs::remove_file(&cur_wav);
     }
@@ -4573,6 +4689,30 @@ mod tests {
         // Расширяться некуда, длительность 0.3с < 0.5с -> безопасный откат на None
         let res = smart_word_bounds(&s0, 10.0, &segs, "0");
         assert!(res.is_none(), "sandwiched phrase < 0.5s must safely return None");
+    }
+
+    #[test]
+    fn test_smart_word_bounds_respects_same_speaker_neighbor() {
+        // Две соседние короткие фразы ОДНОГО спикера "0": расширение s0 не должно заходить на s1.
+        let s0 = seg("s0", 10.0, 10.6, "Привет");
+        let s1 = seg("s1", 10.65, 11.2, "Друг");
+        let segs = vec![(0, &s0), (1, &s1)];
+
+        let (ws, we, _) = smart_word_bounds(&s0, 10.0, &segs, "0").expect("should expand leftward only");
+        assert!(we <= 10.65 + 1e-6, "must not expand into same-speaker neighbor: we={we}");
+        assert!(ws < 10.0, "should compensate by expanding left: ws={ws}");
+    }
+
+    #[test]
+    fn test_qc_check_text_wer_cer_and_truncation() {
+        assert_eq!(qc_check_text("Привет как твои дела", "Привет как твои дела", "ru"), None);
+        assert_eq!(qc_check_text("Привет как твои дела", "Привет как", "ru"), Some("обрыв конца"));
+        assert_eq!(qc_check_text("Привет как твои дела", "Совершенно другой текст тут", "ru"), Some("низкое совпадение"));
+        assert_eq!(qc_check_text("Да", "Да", "ru"), None);
+        assert_eq!(qc_check_text("О", "ООООООООО", "ru"), Some("повтор/вой"));
+        // CJK CER check
+        assert_eq!(qc_check_text("我不知道你在说什么", "我不知道你在说什么", "zh"), None);
+        assert_eq!(qc_check_text("我不知道你在说什么", "今天天气很好啊", "zh"), Some("низкое совпадение"));
     }
 
     #[test]

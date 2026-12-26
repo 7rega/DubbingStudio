@@ -153,12 +153,10 @@ pub fn is_selection_key(key: &str) -> bool {
             | "bench"           // пер-стадийный бенчмарк (bench.json + ⏱ в журнале); галка в настройках, ВЫКЛ по умолчанию
             | "duck_on"         // дакинг фона под дубляжом (приглушать фон под речью); ВЫКЛ по умолчанию — не всем нужен
             | "qc_asr"          // "1" -> авто-проверка услышанного текста через Whisper ASR; "0" -> выкл (быстрый синтез)
-            | "qc_duration"     // "1" -> строгий контроль длительности/растяжения; "0" -> без ограничений
+            | "timing_mode"     // "natural" (дефолт) | "strict" | "free" — единая политика хронометража и темпа
             | "qc_voice"        // "1" (по умолчанию) -> авто-контроль пола (F0) и тембра (Voice QC); "0" -> выкл
             | "qc_voice_timbre" // "1" (по умолчанию) -> проверять схожесть тембра WeSpeaker; "0" -> только пол по F0
             | "multitake"       // "1" -> генерировать 3 дубля каждой фразы и выбирать лучший по таймингу; "0" -> один дубль (быстро)
-            | "breath_on"       // "1" -> авто-вставка легких вдохов в паузах между фразами; "0" -> выкл
-            | "speech_rate_on"  // "1" -> адаптация темпа генерации TTS под длину текста/слота; "0" -> дефолт темп
             | "emo_ref_on"      // "1" -> эмоциональный референс сцены (перенос эмоций из оригинального вокала); "0" -> выкл
             | "drama_vram_gb"   // ограничение VRAM для Drama 3, ГБ; "0" (по умолчанию) — авто
             | "auto_shorten"    // "1" (по умолчанию) -> не влезшие в слот фразы рендер сокращает через LLM и озвучивает заново
@@ -203,9 +201,7 @@ pub fn is_selection_key(key: &str) -> bool {
             | "auto_cast_on"
             | "vision_on"
             | "pause_squeeze_on"
-            | "rubberband_stretch_on"
             | "vo_lead_in"
-            | "dub_reverb_match"
             | "emo_ref_clean"
             | "emo_ref_composite"
             | "smart_ref_trim"
@@ -220,6 +216,7 @@ pub fn is_selection_key(key: &str) -> bool {
 pub fn is_selection_value(key: &str, value: &str) -> bool {
     match key {
         "llm_provider" | "vision_provider" => LlmBackend::parse(value).is_some(),
+        "timing_mode" => dub_core::fit::TimingMode::parse(value).is_some(),
         "drama_vram_gb" => value.parse::<u32>().is_ok_and(|gb| gb == 0 || (DRAMA_MIN_LIMIT_GB..=256).contains(&gb)),
         _ => true,
     }
@@ -339,6 +336,20 @@ pub fn qc_voice_enabled(mroot: &Path) -> bool {
 /// Включена ли проверка схожести тембра WeSpeaker внутри Voice QC (дефолт true / "1"; "0" -> только F0-контроль пола).
 pub fn qc_voice_timbre_enabled(mroot: &Path) -> bool {
     bool_selection_default_true(mroot, "qc_voice_timbre")
+}
+
+/// Политика подгонки хронометража и темпа (`natural` | `strict` | `free`).
+/// Для старых `active.json` без `timing_mode`: `qc_duration="0"` -> `Free`, иначе `Natural`.
+pub fn timing_mode(mroot: &Path) -> dub_core::fit::TimingMode {
+    let sel = load_selection(mroot);
+    if let Some(m) = pick(&sel, "timing_mode").and_then(dub_core::fit::TimingMode::parse) {
+        return m;
+    }
+    if pick(&sel, "qc_duration") == Some("0") {
+        dub_core::fit::TimingMode::Free
+    } else {
+        dub_core::fit::TimingMode::Natural
+    }
 }
 
 /// Включён ли композитный Emo-Ref (< 3.6 с) для Drama 3 (дефолт false / "0"; вкл "1").
@@ -1376,6 +1387,8 @@ mod secret_tests {
         assert!(is_selection_key("tts_engine") && is_selection_key("higgs_quant") && is_selection_key("higgs_execution") && is_selection_key("drama_vram_gb") && is_selection_key("sep_mode") && is_selection_key("diar_model") && is_selection_key("mcp_on"));
         assert!(is_selection_key("qc_voice") && is_selection_key("qc_voice_timbre"));
         assert!(is_selection_key("emo_ref_composite"));
+        assert!(is_selection_key("timing_mode") && !is_selection_key("qc_duration") && !is_selection_key("speech_rate_on"));
+        assert!(is_selection_value("timing_mode", "natural") && is_selection_value("timing_mode", "strict") && is_selection_value("timing_mode", "free") && !is_selection_value("timing_mode", "unlimited"));
         assert!(!is_selection_key("proxy_on") && !is_selection_key("proxy_mode"), "the proxy changes only through its form");
         assert!(is_selection_value("vision_provider", "server") && !is_selection_value("llm_provider", "ollama"));
         assert!(is_selection_value("drama_vram_gb", "0") && is_selection_value("drama_vram_gb", "6") && !is_selection_value("drama_vram_gb", "4"));
@@ -1427,6 +1440,13 @@ mod provider_tests {
         assert!(emo_ref_composite_enabled(&root));
         set_selection(&root, "emo_ref_composite", "0").unwrap();
         assert!(!emo_ref_composite_enabled(&root));
+        assert_eq!(timing_mode(&root), dub_core::fit::TimingMode::Natural);
+        set_selection(&root, "timing_mode", "strict").unwrap();
+        assert_eq!(timing_mode(&root), dub_core::fit::TimingMode::Strict);
+        set_selection(&root, "timing_mode", "free").unwrap();
+        assert_eq!(timing_mode(&root), dub_core::fit::TimingMode::Free);
+        std::fs::write(root.join("active.json"), r#"{"qc_duration":"0"}"#).unwrap();
+        assert_eq!(timing_mode(&root), dub_core::fit::TimingMode::Free);
         std::fs::remove_dir_all(&root).unwrap();
     }
 

@@ -3,15 +3,14 @@ import { useTranslation } from "react-i18next";
 import { AnimatePresence, motion } from "motion/react";
 import {
   AudioLines,
-  AudioWaveform,
   Captions,
   Clock,
   Languages,
   Layers,
+  Loader2,
   Mic2,
   Scissors,
   ShieldCheck,
-  Sparkles,
   SpellCheck,
   Star,
   Timer,
@@ -23,26 +22,24 @@ import { api } from "../../lib/api";
 import { useStore } from "../../store";
 import SettingSwitch from "./SettingSwitch";
 
+type TimingMode = "natural" | "strict" | "free";
+
 export default function QualitySection() {
   const { t } = useTranslation();
   const [qcAsr, setQcAsr] = useState(false);
-  const [qcDur, setQcDur] = useState(true);
+  const [timingMode, setTimingMode] = useState<TimingMode>("natural");
   const [qcVoice, setQcVoice] = useState(true);
   const [qcVoiceTimbre, setQcVoiceTimbre] = useState(true);
   const [multitake, setMultitake] = useState(false);
   const [trGender, setTrGender] = useState(true);
   const [trGenderCheck, setTrGenderCheck] = useState(true);
   const [trLatin, setTrLatin] = useState(true);
-  const [speechRateOn, setSpeechRateOn] = useState(true);
   const [emoRefOn, setEmoRefOn] = useState(true);
   const [emoRefClean, setEmoRefClean] = useState(false);
   const [emoRefComposite, setEmoRefComposite] = useState(false);
   const [smartRefTrimOn, setSmartRefTrimOn] = useState(true);
   const [pauseSqueezeOn, setPauseSqueezeOn] = useState(true);
-  const [rubberbandStretchOn, setRubberbandStretchOn] = useState(false);
-  const [rubberbandAvailable, setRubberbandAvailable] = useState<boolean | null>(null);
   const [voLeadIn, setVoLeadIn] = useState(true);
-  const [dubReverbMatch, setDubReverbMatch] = useState(true);
   const [bench, setBench] = useState(false);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
@@ -55,23 +52,25 @@ export default function QualitySection() {
         const s = c.selection ?? {};
         setBench(s.bench === "1");
         setQcAsr(s.qc_asr === "1");
-        setQcDur(s.qc_duration !== "0");
+        if (s.timing_mode === "natural" || s.timing_mode === "strict" || s.timing_mode === "free") {
+          setTimingMode(s.timing_mode);
+        } else if (s.qc_duration === "0") {
+          setTimingMode("free");
+        } else {
+          setTimingMode("natural");
+        }
         setQcVoice(s.qc_voice !== "0");
         setQcVoiceTimbre(s.qc_voice_timbre !== "0");
         setMultitake(s.multitake === "1");
         setTrGender(s.tr_gender !== "0");
         setTrGenderCheck(s.tr_gender_check !== "0");
         setTrLatin(s.tr_latin !== "0");
-        setSpeechRateOn(s.speech_rate_on !== "0");
         setEmoRefOn(s.emo_ref_on !== "0");
         setEmoRefClean(s.emo_ref_clean === "1");
         setEmoRefComposite(s.emo_ref_composite === "1");
         setSmartRefTrimOn(s.smart_ref_trim !== "0");
         setPauseSqueezeOn(s.pause_squeeze_on !== "0");
-        setRubberbandStretchOn(s.rubberband_stretch_on === "1");
-        setRubberbandAvailable(c.rubberband_available ?? false);
         setVoLeadIn(s.vo_lead_in !== "0");
-        setDubReverbMatch(s.dub_reverb_match !== "0");
         if (s.auto_cast_on !== undefined) {
           setAutoCastOn(s.auto_cast_on !== "0");
         }
@@ -92,6 +91,42 @@ export default function QualitySection() {
     }
   };
 
+  const pickTimingMode = async (next: TimingMode) => {
+    if (next === timingMode) return;
+    const prev = timingMode;
+    setTimingMode(next);
+    setBusyKey("timing_mode");
+    try {
+      await api.setSelection("timing_mode", next);
+    } catch {
+      setTimingMode(prev); // откат при ошибке
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const timingOptions: { id: TimingMode; label: string; recommended?: boolean }[] = [
+    { id: "natural", label: t("qc.timingMode.natural", "Естественный"), recommended: true },
+    { id: "strict", label: t("qc.timingMode.strict", "Строгий синхрон") },
+    { id: "free", label: t("qc.timingMode.free", "Без ускорения") },
+  ];
+
+  const timingHint =
+    timingMode === "natural"
+      ? t(
+          "qc.timingMode.naturalHint",
+          "Рекомендуется: нативный темп TTS (если движок поддерживает), свободный хвост до следующей реплики и жёсткий потолок atempo 1.25× (1.30× на коротких)."
+        )
+      : timingMode === "strict"
+        ? t(
+            "qc.timingMode.strictHint",
+            "Точные границы реплики: разрешено ускорение до 4.0× для жёсткого попадания в таймкод (на плотных фразах речь может звучать быстро)."
+          )
+        : t(
+            "qc.timingMode.freeHint",
+            "100% чистый выход TTS: без адаптации скорости, без сжатия пауз и без atempo (возможен сдвиг на плотных диалогах)."
+          );
+
   const groupTitle = "text-[11px] uppercase tracking-[0.14em] text-[var(--color-muted)] font-semibold mb-2";
   const groupCard = "rounded-xl border border-white/[0.08] divide-y divide-white/[0.06] bg-white/[0.035] overflow-hidden";
 
@@ -109,15 +144,6 @@ export default function QualitySection() {
             on={qcAsr}
             busy={busyKey === "qc_asr"}
             onToggle={() => toggle("qc_asr", qcAsr, setQcAsr)}
-          />
-          <SettingSwitch
-            icon={Clock}
-            label={t("qc.durationTitle", "Контроль длительности фраз (Stretch QC)")}
-            hint={t("qc.durationDesc", "подгонка хронометража и максимального растяжения")}
-            tip="Подгонка скорости и контроль хронометража аудио под рамки субтитра"
-            on={qcDur}
-            busy={busyKey === "qc_duration"}
-            onToggle={() => toggle("qc_duration", qcDur, setQcDur)}
           />
           <SettingSwitch
             icon={Star}
@@ -185,15 +211,58 @@ export default function QualitySection() {
       <section>
         <div className={groupTitle}>{t("qc.groupVoice", "Интонация и темп речи")}</div>
         <div className={groupCard}>
-          <SettingSwitch
-            icon={Sparkles}
-            label={t("qc.speechRateTitle", "Динамический темп речи (Speech Rate TTS)")}
-            hint={t("qc.speechRateDesc", "адаптация скорости выговора нейросети под длину текста в окне")}
-            tip="Динамическая адаптация темпа генерации нейросети под длину текста и доступный временной слот"
-            on={speechRateOn}
-            busy={busyKey === "speech_rate_on"}
-            onToggle={() => toggle("speech_rate_on", speechRateOn, setSpeechRateOn)}
-          />
+          <div className="px-3.5 py-3 space-y-2.5">
+            <div className="flex items-start gap-3">
+              <Clock size={15} className="mt-0.5 shrink-0 text-[var(--color-accent)]" />
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium text-[var(--color-text)]">
+                  {t("qc.timingMode.title", "Подгонка хронометража")}
+                </div>
+                <div className="text-[11px] leading-snug text-[var(--color-muted)]">
+                  {t("qc.timingMode.desc", "единая политика темпа речи и укладки фраз в тайминг (рекомендуется «Естественный»)")}
+                </div>
+              </div>
+              {busyKey === "timing_mode" && (
+                <Loader2 size={13} className="mt-0.5 shrink-0 animate-spin text-[var(--color-muted)]" />
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5 pl-6" role="radiogroup" aria-label={t("qc.timingMode.title", "Подгонка хронометража")}>
+              {timingOptions.map((opt) => {
+                const active = timingMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    role="radio"
+                    aria-checked={active}
+                    disabled={busyKey === "timing_mode"}
+                    onClick={() => pickTimingMode(opt.id)}
+                    className={`flex-1 min-w-[120px] px-2.5 py-1.5 rounded-lg text-[12px] font-medium border transition-colors disabled:opacity-50 ${
+                      active
+                        ? "border-[var(--color-accent)] bg-[color-mix(in_oklab,var(--color-accent)_16%,transparent)] text-[var(--color-text)]"
+                        : "border-white/[0.10] bg-white/[0.02] text-[var(--color-muted)] hover:text-[var(--color-text)] hover:border-white/[0.18]"
+                    }`}
+                  >
+                    <span>{opt.label}</span>
+                    {opt.recommended && (
+                      <span className="ml-1.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--color-accent)]">
+                        {t("qc.timingMode.recommended", "рек.")}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="pl-6 text-[11px] leading-snug text-[var(--color-muted)]">
+              {timingHint}{" "}
+              <span className="opacity-75">
+                {t(
+                  "qc.timingMode.engineNote",
+                  "Нативная скорость генерации применяется для Higgs server; для Drama 3 работает политика слота и потолка atempo."
+                )}
+              </span>
+            </div>
+          </div>
           <SettingSwitch
             icon={Mic2}
             label={t("qc.emoRefTitle", "Эмоциональный референс сцены (Emo-Ref)")}
@@ -244,25 +313,6 @@ export default function QualitySection() {
             on={pauseSqueezeOn}
             busy={busyKey === "pause_squeeze_on"}
             onToggle={() => toggle("pause_squeeze_on", pauseSqueezeOn, setPauseSqueezeOn)}
-          />
-          <SettingSwitch
-            icon={AudioWaveform}
-            label={t("settings.rubberbandStretch", "Студийный time-stretch (Rubberband)")}
-            hint={t("settings.rubberbandStretchDesc", "высококачественное сжатие и растяжение речи без повтора слогов")}
-            tip={
-              rubberbandAvailable === false
-                ? t(
-                    "settings.rubberbandUnavailableTip",
-                    "Внимание: используемый FFmpeg собран без librubberband. Рекомендуется оставить выключенным."
-                  )
-                : t(
-                    "settings.rubberbandStretchTip",
-                    "Алгоритм Rubberband для плавной подгонки фраз в тайминг. Если выключено — используется стандартный atempo."
-                  )
-            }
-            on={rubberbandStretchOn}
-            busy={busyKey === "rubberband_stretch_on"}
-            onToggle={() => toggle("rubberband_stretch_on", rubberbandStretchOn, setRubberbandStretchOn)}
           />
         </div>
       </section>
@@ -340,15 +390,6 @@ export default function QualitySection() {
             on={voLeadIn}
             busy={busyKey === "vo_lead_in"}
             onToggle={() => toggle("vo_lead_in", voLeadIn, setVoLeadIn)}
-          />
-          <SettingSwitch
-            icon={Sparkles}
-            label={t("settings.dubReverb", "Пространственная акустика (Early Reflections)")}
-            hint={t("settings.dubReverbDesc", "легкое акустическое согласование пространства")}
-            tip={t("settings.dubReverbHint")}
-            on={dubReverbMatch}
-            busy={busyKey === "dub_reverb_match"}
-            onToggle={() => toggle("dub_reverb_match", dubReverbMatch, setDubReverbMatch)}
           />
           <SettingSwitch
             icon={Wand2}

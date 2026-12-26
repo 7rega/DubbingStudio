@@ -81,31 +81,76 @@ pub fn calibrate(samples: impl IntoIterator<Item = (usize, f64)>) -> Option<Cali
 
 /// Короче слот не бывает: у реплики без паузы до соседа всё равно есть место на выдох.
 pub const MIN_SLOT: f64 = 0.3;
-/// Отставание дубля от реплики оригинала, после которого кап ускорения поднимается, чтобы догнать синхрон.
-pub const DRIFT_ESCALATE: f64 = 0.6;
-/// Потолок ускорения, когда контроль длительности выключен.
-pub const CAP_UNCHECKED: f64 = 10.0;
+/// Потолок ускорения в режиме `Strict` (жёсткий синхрон).
+pub const CAP_STRICT: f64 = 4.0;
+/// Безопасный коридор адаптации скорости генерации TTS по языковому темпу (`table_cps`).
+pub const NATURAL_SPEED_MIN: f64 = 0.85;
+pub const NATURAL_SPEED_MAX: f64 = 1.25;
+pub const STRICT_SPEED_MIN: f64 = 0.85;
+pub const STRICT_SPEED_MAX: f64 = 1.35;
 /// Слоты короче этого получают кап не ниже `SHORT_SLOT_CAP`: на коротком слоте тот же сдвиг в секундах —
 /// большой множитель.
 pub const SHORT_SLOT: f64 = 1.5;
 pub const SHORT_SLOT_CAP: f64 = 1.30;
-/// Потолки эскалации: при «динамическом темпе речи» и при догоне дрейфа.
-pub const CAP_SPEECH_RATE: f64 = 4.0;
-pub const CAP_DRIFT: f64 = 2.0;
+
+/// Единая политика подгонки длительности и темпа фразы дубляжа.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TimingMode {
+    /// Естественный (рекомендуется): адаптация темпа TTS (0.85–1.25×, если движок поддерживает),
+    /// свободный хвост `room` до следующей реплики и жёсткий потолок `atempo` (`max_stretch`, `1.30×` на коротких).
+    #[default]
+    Natural,
+    /// Строгий синхрон: точные границы реплики (`end - start - lead_in`) и ускорение до `4.0×`.
+    Strict,
+    /// Без ускорения: 100% чистый выход TTS (без адаптации скорости, без сжатия пауз и без `atempo`).
+    Free,
+}
+
+impl TimingMode {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "natural" => Some(Self::Natural),
+            "strict" => Some(Self::Strict),
+            "free" => Some(Self::Free),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Natural => "natural",
+            Self::Strict => "strict",
+            Self::Free => "free",
+        }
+    }
+}
+
+/// Желаемый коэффициент скорости генерации TTS (`speed`) по длине текста и языковому темпу `cps`.
+pub fn tts_speed(units: usize, expected_dur: f64, cps: f64, mode: TimingMode) -> f64 {
+    if mode == TimingMode::Free || units == 0 || expected_dur <= 0.1 || cps <= 0.0 {
+        return 1.0;
+    }
+    let ideal_dur = units as f64 / cps;
+    let ratio = ideal_dur / expected_dur;
+    match mode {
+        TimingMode::Natural => ratio.clamp(NATURAL_SPEED_MIN, NATURAL_SPEED_MAX),
+        TimingMode::Strict => ratio.clamp(STRICT_SPEED_MIN, STRICT_SPEED_MAX),
+        TimingMode::Free => 1.0,
+    }
+}
 
 /// Настройки подгонки, от которых зависят слот и кап.
 #[derive(Clone, Copy, Debug)]
 pub struct FitRules {
-    /// «Динамический темп речи»: фраза укладывается в точные границы своей реплики.
-    pub speech_rate_on: bool,
-    /// Контроль длительности: выключен — ускорение не ограничено.
-    pub qc_duration: bool,
-    /// Штатный предел ускорения (EngineOpts::max_stretch).
+    /// Политика подгонки хронометража (`natural` / `strict` / `free`).
+    pub mode: TimingMode,
+    /// Штатный предел ускорения для режима `Natural` (EngineOpts::max_stretch).
     pub max_stretch: f64,
 }
 
 /// Слот фразы: `room` — от начала укладки до начала следующей реплики, `target` — во что фраза
-/// укладывается, `cap` — штатный предел ускорения для этого слота (без эскалации).
+/// укладывается, `cap` — штатный предел ускорения для этого слота.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Slot {
     pub room: f64,
@@ -117,13 +162,20 @@ pub struct Slot {
 /// следующей реплики `next_start`.
 pub fn slot(seg_start: f64, seg_end: f64, at: f64, next_start: f64, rules: &FitRules) -> Slot {
     let room = (next_start - at).max(MIN_SLOT);
-    let target = if rules.speech_rate_on { (seg_end - seg_start).max(MIN_SLOT) } else { room };
-    let cap = if !rules.qc_duration {
-        CAP_UNCHECKED
-    } else if target < SHORT_SLOT {
-        rules.max_stretch.max(SHORT_SLOT_CAP)
-    } else {
-        rules.max_stretch
+    let target = match rules.mode {
+        TimingMode::Strict => (seg_end - seg_start).max(MIN_SLOT),
+        TimingMode::Natural | TimingMode::Free => room,
+    };
+    let cap = match rules.mode {
+        TimingMode::Free => 1.0,
+        TimingMode::Strict => CAP_STRICT,
+        TimingMode::Natural => {
+            if target < SHORT_SLOT {
+                rules.max_stretch.max(SHORT_SLOT_CAP)
+            } else {
+                rules.max_stretch
+            }
+        }
     };
     Slot { room, target, cap }
 }
@@ -137,20 +189,19 @@ pub fn needed(raw_secs: f64, target: f64) -> f64 {
     }
 }
 
-/// Кап, с которым рендер реально подгоняет клип: при «динамическом темпе речи» — сколько нужно (до
-/// `CAP_SPEECH_RATE`), при отставании дубля больше `DRIFT_ESCALATE` — сколько нужно для догона (до
-/// `CAP_DRIFT`), иначе штатный.
-pub fn eff_cap(cap: f64, needed: f64, drift: f64, rules: &FitRules) -> f64 {
-    if rules.speech_rate_on {
-        cap.max(needed).min(CAP_SPEECH_RATE)
-    } else if drift > DRIFT_ESCALATE {
-        cap.max(needed).min(CAP_DRIFT)
-    } else {
-        cap
+/// Кап, с которым рендер реально подгоняет клип:
+/// - `Natural`: жёсткий честный потолок `cap` (без скрытых эскалаций);
+/// - `Strict`: сколько нужно для попадания в границы реплики, до `CAP_STRICT`;
+/// - `Free`: `1.0` (100% чистый выход TTS без `atempo`).
+pub fn eff_cap(cap: f64, needed: f64, _drift: f64, rules: &FitRules) -> f64 {
+    match rules.mode {
+        TimingMode::Free => 1.0,
+        TimingMode::Natural => cap,
+        TimingMode::Strict => cap.max(needed).min(CAP_STRICT),
     }
 }
 
-/// Потолок `eff_cap` при отставании `drift`: сильнее рендер не ускорит клип никогда.
+/// Потолок `eff_cap`: сильнее рендер не ускорит клип никогда.
 pub fn cap_ceiling(cap: f64, drift: f64, rules: &FitRules) -> f64 {
     eff_cap(cap, f64::INFINITY, drift, rules)
 }
@@ -165,7 +216,7 @@ pub fn over(needed: f64, eff_cap: f64) -> bool {
 pub enum Verdict {
     /// Звучит в своём темпе: оценка не длиннее слота.
     Fits,
-    /// Рендер уложит её ускорением в пределах своего капа (`cap_ceiling` без отставания).
+    /// Рендер уложит её ускорением в пределах своего капа (`cap_ceiling`).
     Tight,
     /// Не уложится и с ним.
     Impossible,
@@ -213,7 +264,9 @@ pub fn char_budget(dur: f64, cps: f64) -> Option<usize> {
 mod tests {
     use super::*;
 
-    const RULES: FitRules = FitRules { speech_rate_on: false, qc_duration: true, max_stretch: 1.25 };
+    const NATURAL: FitRules = FitRules { mode: TimingMode::Natural, max_stretch: 1.25 };
+    const STRICT: FitRules = FitRules { mode: TimingMode::Strict, max_stretch: 1.25 };
+    const FREE: FitRules = FitRules { mode: TimingMode::Free, max_stretch: 1.25 };
 
     #[test]
     fn units_count_characters_with_single_spaces() {
@@ -241,54 +294,92 @@ mod tests {
     }
 
     #[test]
-    fn slot_follows_the_speech_rate_switch() {
-        let s = slot(1.0, 2.0, 1.2, 4.0, &RULES);
-        assert!((s.room - 2.8).abs() < 1e-9 && (s.target - 2.8).abs() < 1e-9 && s.cap == 1.25);
-        let sr = FitRules { speech_rate_on: true, ..RULES };
-        let s = slot(1.0, 2.0, 1.0, 4.0, &sr);
-        assert!((s.target - 1.0).abs() < 1e-9 && s.cap == SHORT_SLOT_CAP);
-        let off = FitRules { qc_duration: false, ..RULES };
-        assert_eq!(slot(0.0, 5.0, 0.0, 6.0, &off).cap, CAP_UNCHECKED);
-        assert_eq!(slot(3.0, 3.1, 3.0, 3.1, &RULES).target, MIN_SLOT);
+    fn timing_mode_parse_and_roundtrip() {
+        assert_eq!(TimingMode::parse("natural"), Some(TimingMode::Natural));
+        assert_eq!(TimingMode::parse("STRICT"), Some(TimingMode::Strict));
+        assert_eq!(TimingMode::parse(" free "), Some(TimingMode::Free));
+        assert_eq!(TimingMode::parse("unlimited"), None);
+        assert_eq!(TimingMode::Natural.as_str(), "natural");
+        assert_eq!(TimingMode::Strict.as_str(), "strict");
+        assert_eq!(TimingMode::Free.as_str(), "free");
     }
 
     #[test]
-    fn eff_cap_escalates_only_for_speech_rate_or_drift() {
-        assert_eq!(eff_cap(1.25, 1.8, 0.0, &RULES), 1.25);
-        assert_eq!(eff_cap(1.25, 1.8, 0.7, &RULES), 1.8);
-        assert_eq!(eff_cap(1.25, 2.6, 0.7, &RULES), CAP_DRIFT);
-        let sr = FitRules { speech_rate_on: true, ..RULES };
-        assert_eq!(eff_cap(1.25, 3.0, 0.0, &sr), 3.0);
-        assert_eq!(eff_cap(1.25, 5.0, 0.0, &sr), CAP_SPEECH_RATE);
-        assert_eq!(eff_cap(1.25, 0.9, 0.0, &sr), 1.25);
+    fn tts_speed_uses_language_cps_and_clamps_by_mode() {
+        assert_eq!(tts_speed(50, 2.0, 13.0, TimingMode::Free), 1.0);
+        assert_eq!(tts_speed(26, 2.0, table_cps("ru"), TimingMode::Natural), 1.0);
+        assert_eq!(tts_speed(52, 2.0, table_cps("ru"), TimingMode::Natural), NATURAL_SPEED_MAX);
+        assert_eq!(tts_speed(52, 2.0, table_cps("ru"), TimingMode::Strict), STRICT_SPEED_MAX);
+        assert_eq!(tts_speed(5, 2.0, table_cps("ru"), TimingMode::Natural), NATURAL_SPEED_MIN);
+        assert_eq!(tts_speed(11, 2.0, table_cps("zh"), TimingMode::Natural), 1.0);
+    }
+
+    #[test]
+    fn slot_follows_the_timing_mode() {
+        // Natural uses room and keeps hard max_stretch ceiling.
+        let s = slot(1.0, 2.0, 1.2, 4.0, &NATURAL);
+        assert!((s.room - 2.8).abs() < 1e-9 && (s.target - 2.8).abs() < 1e-9 && s.cap == 1.25);
+        let short_nat = slot(1.0, 2.0, 1.0, 2.0, &NATURAL);
+        assert!((short_nat.target - 1.0).abs() < 1e-9 && short_nat.cap == SHORT_SLOT_CAP);
+
+        // Strict targets exact subtitle boundaries and allows up to CAP_STRICT.
+        let st = slot(1.0, 2.0, 1.0, 4.0, &STRICT);
+        assert!((st.target - 1.0).abs() < 1e-9 && st.cap == CAP_STRICT);
+
+        // Free uses room and never speeds up (cap = 1.0).
+        let fr = slot(1.0, 2.0, 1.0, 4.0, &FREE);
+        assert!((fr.target - 3.0).abs() < 1e-9 && fr.cap == 1.0);
+
+        assert_eq!(slot(3.0, 3.1, 3.0, 3.1, &NATURAL).target, MIN_SLOT);
+    }
+
+    #[test]
+    fn eff_cap_keeps_hard_ceiling_in_natural_and_never_accelerates_in_free() {
+        assert_eq!(eff_cap(1.25, 1.8, 0.0, &NATURAL), 1.25);
+        assert_eq!(eff_cap(1.25, 1.8, 0.9, &NATURAL), 1.25, "natural must not escalate on drift");
+        assert_eq!(eff_cap(1.0, 1.8, 0.9, &FREE), 1.0, "free never stretches");
+        assert_eq!(eff_cap(CAP_STRICT, 3.0, 0.0, &STRICT), CAP_STRICT);
+        assert_eq!(eff_cap(1.25, 5.0, 0.0, &STRICT), CAP_STRICT);
     }
 
     #[test]
     fn verdict_bands() {
-        let s = Slot { room: 2.0, target: 2.0, cap: 1.25 };
-        assert_eq!(verdict(2.0, &s, &RULES), Verdict::Fits);
-        assert_eq!(verdict(2.5, &s, &RULES), Verdict::Tight);
-        assert_eq!(verdict(2.51, &s, &RULES), Verdict::Impossible);
-        assert_eq!(verdict(estimate("a".repeat(26).as_str(), 13.0), &s, &RULES), Verdict::Fits);
-        let sr = FitRules { speech_rate_on: true, ..RULES };
-        assert_eq!(verdict(2.51, &s, &sr), Verdict::Tight, "the dynamic speech rate speeds a line up to x4");
-        assert_eq!(verdict(8.0, &s, &sr), Verdict::Tight);
-        assert_eq!(verdict(8.01, &s, &sr), Verdict::Impossible);
+        let s_nat = Slot { room: 2.0, target: 2.0, cap: 1.25 };
+        assert_eq!(verdict(2.0, &s_nat, &NATURAL), Verdict::Fits);
+        assert_eq!(verdict(2.5, &s_nat, &NATURAL), Verdict::Tight);
+        assert_eq!(verdict(2.51, &s_nat, &NATURAL), Verdict::Impossible);
+        assert_eq!(verdict(estimate("a".repeat(26).as_str(), 13.0), &s_nat, &NATURAL), Verdict::Fits);
+
+        let s_str = Slot { room: 2.0, target: 2.0, cap: CAP_STRICT };
+        assert_eq!(verdict(2.51, &s_str, &STRICT), Verdict::Tight);
+        assert_eq!(verdict(8.0, &s_str, &STRICT), Verdict::Tight);
+        assert_eq!(verdict(8.01, &s_str, &STRICT), Verdict::Impossible);
+
+        let s_free = Slot { room: 2.0, target: 2.0, cap: 1.0 };
+        assert_eq!(verdict(2.0, &s_free, &FREE), Verdict::Fits);
+        assert_eq!(verdict(2.01, &s_free, &FREE), Verdict::Impossible);
     }
 
     #[test]
     fn over_is_measured_against_the_cap_the_render_applied() {
-        let sr = FitRules { speech_rate_on: true, ..RULES };
-        assert_eq!(cap_ceiling(1.25, 0.0, &RULES), 1.25);
-        assert_eq!(cap_ceiling(1.25, 0.7, &RULES), CAP_DRIFT);
-        assert_eq!(cap_ceiling(1.25, 0.0, &sr), CAP_SPEECH_RATE);
-        for (needed, drift, rules) in [(1.3, 0.0, &RULES), (1.9, 0.7, &RULES), (2.1, 0.7, &RULES), (3.9, 0.0, &sr), (4.2, 0.0, &sr)] {
+        assert_eq!(cap_ceiling(1.25, 0.0, &NATURAL), 1.25);
+        assert_eq!(cap_ceiling(1.25, 0.9, &NATURAL), 1.25);
+        assert_eq!(cap_ceiling(1.25, 0.0, &STRICT), CAP_STRICT);
+        assert_eq!(cap_ceiling(1.0, 0.9, &FREE), 1.0);
+        for (needed, drift, rules) in [
+            (1.3, 0.0, &NATURAL),
+            (1.9, 0.7, &NATURAL),
+            (1.05, 0.0, &FREE),
+            (3.9, 0.0, &STRICT),
+            (4.2, 0.0, &STRICT),
+        ] {
             let applied = eff_cap(1.25, needed, drift, rules);
             assert_eq!(over(needed, applied), over(needed, cap_ceiling(1.25, drift, rules)), "{needed} {drift}");
         }
-        assert!(over(1.3, eff_cap(1.25, 1.3, 0.0, &RULES)));
-        assert!(!over(3.9, eff_cap(1.25, 3.9, 0.0, &sr)), "sped up x3.9, the line fits");
-        assert!(over(4.2, eff_cap(1.25, 4.2, 0.0, &sr)));
+        assert!(over(1.3, eff_cap(1.25, 1.3, 0.0, &NATURAL)));
+        assert!(over(1.05, eff_cap(1.0, 1.05, 0.0, &FREE)));
+        assert!(!over(3.9, eff_cap(CAP_STRICT, 3.9, 0.0, &STRICT)));
+        assert!(over(4.2, eff_cap(CAP_STRICT, 4.2, 0.0, &STRICT)));
     }
 
     #[test]

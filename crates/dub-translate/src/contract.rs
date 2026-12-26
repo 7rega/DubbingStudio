@@ -336,19 +336,72 @@ pub fn tgt_expects_non_latin(lang: &str) -> bool {
     )
 }
 
-/// Слова ответа, которые законно остаются как в исходнике: числа, термины «не переводить» и имена —
-/// слово с заглавной не в начале строки, которое есть и в исходнике.
+/// Слова ответа, которые законно остаются как в исходнике: числа, термины «не переводить»,
+/// аббревиатуры/бренды с внутренней заглавной (`iPhone`, `Wi-Fi`, `YouTube`, `NASA`) и слова,
+/// которые в **исходнике** встречаются с заглавной НЕ в начале предложения (имена и бренды).
+fn is_sentence_start(src: &str, byte_idx: usize) -> bool {
+    let prefix = src[..byte_idx].trim_end();
+    if prefix.is_empty() {
+        return true;
+    }
+    let last = prefix
+        .trim_end_matches(|c: char| matches!(c, '"' | '\'' | '«' | '»' | '“' | '”' | '(' | '[' | '—' | '–' | '-'))
+        .chars()
+        .last();
+    match last {
+        None => true,
+        Some(c) => matches!(c, '.' | '!' | '?' | '…' | '\n' | '\r'),
+    }
+}
+
+fn source_proper_words(src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    let bytes = src.as_bytes();
+    while i < bytes.len() {
+        let ch = src[i..].chars().next().unwrap();
+        if !ch.is_alphanumeric() {
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            let c = src[i..].chars().next().unwrap();
+            if c.is_alphanumeric() {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+        let w = &src[start..i];
+        let mut chars = w.chars();
+        let first_upper = chars.next().is_some_and(char::is_uppercase);
+        let has_internal_upper = chars.any(char::is_uppercase);
+        let at_sent_start = is_sentence_start(src, start);
+        if has_internal_upper || (first_upper && !at_sent_start) {
+            let n = normalize(w);
+            if !out.contains(&n) {
+                out.push(n);
+            }
+        }
+    }
+    out
+}
+
 fn kept_as_is(out: &str, src: &str, glossary: &[GlossaryEntry]) -> Vec<bool> {
-    let src_words = words_lower(src);
+    let proper_words = source_proper_words(src);
     let keep_words: Vec<String> = glossary.iter().filter(|e| e.keep).flat_map(|e| words_lower(&e.term)).collect();
     out.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
-        .enumerate()
-        .map(|(i, w)| {
+        .map(|w| {
             let n = normalize(w);
+            let mut chars = w.chars();
+            let first_upper = chars.next().is_some_and(char::is_uppercase);
+            let has_internal_upper = chars.any(char::is_uppercase);
             w.chars().all(|c| c.is_numeric())
                 || keep_words.contains(&n)
-                || (i > 0 && w.chars().next().is_some_and(char::is_uppercase) && src_words.contains(&n))
+                || (has_internal_upper && proper_words.contains(&n))
+                || (first_upper && proper_words.contains(&n))
         })
         .collect()
 }
@@ -389,58 +442,123 @@ fn untranslated_reason(src: &str, tgt: &str, tgt_lang: &str, glossary: &[Glossar
     None
 }
 
-/// Слово ответа латиницей, которое не имя и не бренд: те остаются в исходнике с заглавной буквой
-/// («Wi-Fi», «iPhone», «Google»); числа и термины «не переводить» тоже не в счёт.
+/// Слово ответа латиницей, которое не имя и не бренд: настоящие имена/бренды в `src` стоят
+/// с заглавной НЕ в начале предложения либо имеют внутренний верхний регистр («Wi-Fi», «iPhone», «NASA»);
+/// обычные слова, попавшие в начало предложения исходника («Wait», «Sorry», «Please»), бракуются.
 fn leftover_latin(out: &str, src: &str, glossary: &[GlossaryEntry]) -> Option<String> {
-    let src_words = words_lower(src);
     let kept = kept_as_is(out, src, glossary);
     out.split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .zip(kept)
-        .find(|(w, k)| {
-            !k && w.chars().any(|c| c.is_ascii_alphabetic())
-                && !(w.chars().any(char::is_uppercase) && src_words.contains(&normalize(w)))
-        })
+        .find(|(w, k)| !k && w.chars().any(|c| c.is_ascii_alphabetic()))
         .map(|(w, _)| w.to_string())
 }
 
-/// Слова, которые между «я» и формой о себе не меняют рода: «я уже сказала», «я ведь был».
+/// Слова, которые между «я» и формой о себе не меняют рода: частицы, короткие местоимения и обстоятельства.
+/// «сам»/«сама» сюда намеренно НЕ входят — они сами являются маркерами рода.
 const RU_FILLERS: &[&str] = &[
     "не", "уже", "тоже", "также", "ещё", "еще", "бы", "же", "ведь", "так", "только", "просто", "всё", "все",
     "правда", "точно", "никогда", "всегда", "сегодня", "вчера", "раньше", "давно", "наконец", "опять", "снова",
-    "и", "вот", "даже", "сам", "сама", "лично", "честно",
+    "и", "вот", "даже", "лично", "честно", "вероятно", "наверное", "совсем", "почти", "вдруг", "едва", "чуть",
+    "тебя", "тебе", "его", "её", "ее", "их", "ему", "ей", "нам", "вам", "им", "себя", "себе", "меня", "мне",
+    "тут", "там", "здесь", "туда", "сюда", "домой", "дома",
+];
+/// Частые существительные и неизменяемые слова с окончаниями, похожими на глагол прошедшего времени.
+const RU_GENDER_STOPLIST: &[&str] = &[
+    // -ла / -лась
+    "школа", "сила", "пила", "зола", "стрела", "пчела", "скала", "игла", "мгла", "юла", "дела", "тела",
+    "села", "мела", "хвала", "похвала", "вилла", "капелла", "кастрюля", "пастила", "кобура", "молекула", "формула",
+    "капсула", "акула", "гранула", "голова",
+    // -ал / -ел / -ил / -ол / -ул / -ыл / -ял / -ёл
+    "стол", "стул", "пол", "угол", "орёл", "орел", "осёл", "осел", "козёл", "козел", "посол", "глагол", "чехол",
+    "ствол", "дятел", "факел", "ангел", "арсенал", "финал", "канал", "сигнал", "журнал", "металл", "метал",
+    "персонал", "протокол", "вокзал", "квартал", "кристалл", "портал", "идеал", "фестиваль", "подвал", "скандал",
+    "генерал", "адмирал", "терминал", "капитал", "материал", "сериал", "провал", "обвал", "перевал", "причал",
+    "укол", "футбол", "баскетбол", "беспредел", "предел", "отдел", "раздел", "пробел", "прицел", "удел",
+    "караул", "разгул", "аул", "тыл", "пыл", "костыль", "крокодил", "дебил", "автомобиль",
+    "символ", "пиксель", "узел", "котёл", "котел",
+];
+/// Короткие (≤ 3 букв) настоящие глаголы прошедшего времени м.р.
+const RU_SHORT_MASC_VERBS: &[&str] = &[
+    "был", "жил", "пил", "бил", "лил", "мыл", "рыл", "выл", "дул", "пел", "сел", "ел", "шёл", "шел",
+    "вёл", "вел", "нёс", "нес", "дал", "пал", "мал", "жал", "мял", "тёл", "тел", "лёг", "лег", "мог",
 ];
 const RU_FEM_ADJ: &[&str] = &[
-    "рада", "готова", "должна", "уверена", "пьяна", "одна", "согласна", "счастлива", "права", "больна",
+    "сама", "рада", "готова", "должна", "уверена", "пьяна", "одна", "согласна", "счастлива", "права", "больна",
     "занята", "благодарна", "виновата", "обязана", "свободна", "голодна", "устала",
 ];
 const RU_MASC_ADJ: &[&str] = &[
-    "рад", "готов", "должен", "уверен", "пьян", "один", "согласен", "счастлив", "прав", "болен", "занят",
+    "сам", "рад", "готов", "должен", "уверен", "пьян", "один", "согласен", "счастлив", "прав", "болен", "занят",
     "благодарен", "виноват", "обязан", "свободен", "голоден", "устал",
 ];
 
-/// Форма говорящего о себе в роде другого пола: «я» (через частицы) и прошедшее время или краткое
-/// прилагательное. Пока только русский.
+/// Классифицирует одиночное слово как форму ж.р. (`Some(Gender::Female)`) или м.р. (`Some(Gender::Male)`).
+fn ru_self_gender(form: &str) -> Option<Gender> {
+    if RU_GENDER_STOPLIST.contains(&form) {
+        return None;
+    }
+    if RU_FEM_ADJ.contains(&form) {
+        return Some(Gender::Female);
+    }
+    if RU_MASC_ADJ.contains(&form) || RU_SHORT_MASC_VERBS.contains(&form) {
+        return Some(Gender::Male);
+    }
+    let n = form.chars().count();
+    if n >= 4 && (form.ends_with("ла") || form.ends_with("лась")) {
+        return Some(Gender::Female);
+    }
+    if n >= 4
+        && (form.ends_with("лся")
+            || ["ал", "ел", "ил", "ол", "ул", "ыл", "ял", "ёл"].iter().any(|e| form.ends_with(e)))
+    {
+        return Some(Gender::Male);
+    }
+    None
+}
+
+/// Форма говорящего о себе в роде другого пола:
+/// - прямой порядок: «я» (+ до 3 безопасных слов-частиц/местоимений/обстоятельств) + форма («я сам/сама», «я тебя любила»);
+/// - обратный порядок: форма + «я» («сказала я», «готов я»), кроме сравнений/союзов перед формой («как/чем/если/чтобы»).
+/// Пока только русский.
 fn other_gender_form(out: &str, g: Gender, lang: &str) -> Option<String> {
     if lang.split(['-', '_']).next().unwrap_or(lang).to_ascii_lowercase() != "ru" {
         return None;
     }
-    let words: Vec<String> = out.split(|c: char| !c.is_alphabetic()).filter(|w| !w.is_empty()).map(|w| w.to_lowercase()).collect();
+    let words: Vec<String> = out
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_lowercase())
+        .collect();
     for (i, w) in words.iter().enumerate() {
         if w != "я" {
             continue;
         }
-        let Some(form) = words[i + 1..].iter().find(|x| !RU_FILLERS.contains(&x.as_str())) else { continue };
-        let n = form.chars().count();
-        let feminine = RU_FEM_ADJ.contains(&form.as_str()) || (n >= 4 && (form.ends_with("ла") || form.ends_with("лась")));
-        let masculine = RU_MASC_ADJ.contains(&form.as_str())
-            || (n >= 3 && (form.ends_with("лся") || ["ал", "ел", "ил", "ол", "ул", "ыл", "ял", "ёл"].iter().any(|e| form.ends_with(e))));
-        let wrong = match g {
-            Gender::Male => feminine,
-            Gender::Female => masculine && !feminine,
-        };
-        if wrong {
-            return Some(format!("я {form}"));
+        // Прямой порядок: «я … форма» в пределах до 3 разрешённых слов-прослоек.
+        let mut checked = 0usize;
+        for cand in &words[i + 1..] {
+            if let Some(fg) = ru_self_gender(cand) {
+                if fg != g {
+                    return Some(format!("я {cand}"));
+                }
+                break;
+            }
+            if RU_FILLERS.contains(&cand.as_str()) && checked < 3 {
+                checked += 1;
+                continue;
+            }
+            break;
+        }
+        // Обратный порядок: «форма я» (исключаем сравнения/союзы: «как сказала я» не ломаем только если это другая конструкция).
+        if i >= 1 {
+            let prev = &words[i - 1];
+            let prev_is_conj = i >= 2 && matches!(words[i - 2].as_str(), "как" | "чем" | "что" | "будто");
+            if !prev_is_conj {
+                if let Some(fg) = ru_self_gender(prev) {
+                    if fg != g {
+                        return Some(format!("{prev} я"));
+                    }
+                }
+            }
         }
     }
     None
@@ -699,5 +817,30 @@ mod tests {
         c.ask(&llm, &msgs, &Sampling::new(0.2, 0.9, 50), 1, &mut |_: &str| {}).unwrap();
         assert!(c.ask(&llm, &msgs, &Sampling::new(0.2, 0.9, 50), 1, &mut |_: &str| {}).is_err(), "after the probe a broken answer is an error");
         assert_eq!(c.format(), Format::Json);
+    }
+
+    #[test]
+    fn gender_check_catches_self_forms_and_ignores_nouns() {
+        assert_eq!(other_gender_form("Я стол вижу", Gender::Female, "ru"), None);
+        assert_eq!(other_gender_form("Я школа окончила", Gender::Male, "ru"), None);
+        assert_eq!(other_gender_form("Я канал открыл", Gender::Female, "ru"), None);
+        assert_eq!(other_gender_form("Я орёл лечу", Gender::Female, "ru"), None);
+        assert_eq!(other_gender_form("Я сама сделаю", Gender::Male, "ru"), Some("я сама".into()));
+        assert_eq!(other_gender_form("Я сам решу", Gender::Female, "ru"), Some("я сам".into()));
+        assert_eq!(other_gender_form("Я тебя любила", Gender::Male, "ru"), Some("я любила".into()));
+        assert_eq!(other_gender_form("Я домой пришёл", Gender::Female, "ru"), Some("я пришёл".into()));
+        assert_eq!(other_gender_form("Сказала я тихо", Gender::Male, "ru"), Some("сказала я".into()));
+        assert_eq!(other_gender_form("Я была там", Gender::Female, "ru"), None);
+        assert_eq!(other_gender_form("Я был там", Gender::Male, "ru"), None);
+        assert_eq!(other_gender_form("Я дала ему ключ", Gender::Male, "ru"), Some("я дала".into()));
+    }
+
+    #[test]
+    fn latin_check_rejects_ordinary_capitalized_sentence_starters() {
+        assert_eq!(leftover_latin("Wait секунду", "Wait a second", &[]), Some("Wait".into()));
+        assert_eq!(leftover_latin("Я опоздал, Sorry", "Sorry, I am late", &[]), Some("Sorry".into()));
+        assert_eq!(leftover_latin("Я использую iPhone", "iPhone is great", &[]), None);
+        assert_eq!(leftover_latin("Я встретил Potter", "I met Potter", &[]), None);
+        assert_eq!(leftover_latin("Включи Wi-Fi", "Turn on Wi-Fi", &[]), None);
     }
 }

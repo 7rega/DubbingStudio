@@ -267,30 +267,9 @@ fn atempo_chain(factor: f64) -> String {
     parts.join(",")
 }
 
-/// Проверить, поддерживает ли используемый FFmpeg аудиофильтр librubberband.
-pub fn check_rubberband_support() -> bool {
-    let program = dub_core::proc::ffmpeg();
-    let out = cmd_silent(&program)
-        .args(["-h", "filter=rubberband"])
-        .output();
-    match out {
-        Ok(o) if o.status.success() => true,
-        _ => {
-            cmd_silent(FFMPEG)
-                .args(["-h", "filter=rubberband"])
-                .output()
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        }
-    }
-}
-
 /// factor>1 ускоряет (укорачивает); <1 замедляет.
-/// При use_rubberband=true использует алгоритм librubberband с мягкими речевыми транзиентами
-/// (transients=smooth:detector=soft:phase=laminar) без вокодерного формантного фильтра.
-/// При use_rubberband=false использует каскадный atempo во временной области (WSOLA).
-/// При ошибке librubberband тихий откат не производится — возвращается понятная ошибка с подсказкой.
-pub fn time_stretch(src: &Path, dst: &Path, factor: f64, use_rubberband: bool) -> Result<(), String> {
+/// Использует каскадный atempo во временной области (WSOLA).
+pub fn time_stretch(src: &Path, dst: &Path, factor: f64) -> Result<(), String> {
     if !factor.is_finite() || factor <= 0.0 {
         return Err(format!("invalid time_stretch factor: {factor}"));
     }
@@ -301,47 +280,15 @@ pub fn time_stretch(src: &Path, dst: &Path, factor: f64, use_rubberband: bool) -
         return Ok(());
     }
 
-    if use_rubberband {
-        // Оптимальные параметры Rubberband для сольной речи:
-        // transients=smooth — сглаживание фазовых переходов на согласных (без кликов и треска);
-        // detector=soft — мягкое детектирование тональных компонент речи;
-        // phase=laminar — сохранение межполосной когерентности гармоник голоса (устраняет металлический фазовый вокодер).
-        let rb_arg = format!(
-            "rubberband=tempo={:.6}:transients=smooth:detector=soft:phase=laminar",
-            factor
-        );
-        let rb_res = run_ff(&[
-            OsStr::new("-y"),
-            OsStr::new("-i"),
-            src.as_os_str(),
-            OsStr::new("-filter:a"),
-            OsStr::new(&rb_arg),
-            dst.as_os_str(),
-        ]);
-
-        match rb_res {
-            Ok(_) if dst.is_file() => Ok(()),
-            Ok(_) => Err("FFmpeg завершился успешно, но выходной файл после rubberband не был создан".into()),
-            Err(err) => {
-                let _ = std::fs::remove_file(dst);
-                Err(format!(
-                    "Ошибка time-stretch через librubberband: {err}.\n\
-                    Убедитесь, что установленный FFmpeg собран с поддержкой librubberband, \
-                    или отключите тумблер «Студийный time-stretch (Rubberband)» в настройках («Интонация и темп речи»)."
-                ))
-            }
-        }
-    } else {
-        let chain = atempo_chain(factor);
-        run_ff(&[
-            OsStr::new("-y"),
-            OsStr::new("-i"),
-            src.as_os_str(),
-            OsStr::new("-filter:a"),
-            OsStr::new(&chain),
-            dst.as_os_str(),
-        ])
-    }
+    let chain = atempo_chain(factor);
+    run_ff(&[
+        OsStr::new("-y"),
+        OsStr::new("-i"),
+        src.as_os_str(),
+        OsStr::new("-filter:a"),
+        OsStr::new(&chain),
+        dst.as_os_str(),
+    ])
 }
 
 /// Найти ближайший переход через ноль (Zero-Crossing) вокруг `center` в пределах `max_search` сэмплов.
@@ -370,137 +317,204 @@ pub fn find_nearest_zero_crossing(samples: &[f32], center: usize, max_search: us
     best_idx
 }
 
-/// Умное сжатие межсловных пауз (squeeze_internal_pauses):
-/// Находит промежутки тишины (< -35 dB) между словами длительностью > min_pause_ms (70 мс)
-/// и сжимает их до target_max_pause_ms (40 мс) с применением Zero-Crossing привязки и 5 мс косинусного кроссфейда.
-/// Не затрагивает сами слова и гласные, сохраняя 100% тембр и естественность речи без щелчков.
-pub fn squeeze_internal_pauses(
+/// Адаптивное относительное сжатие тишины и межсловных пауз под дефицит времени `deficit = actual - target_dur`.
+/// 1) Оценивает шумовой пол (15-й перцентиль) и пик речи (95-й перцентиль) по 10мс RMS-окнам — не режет
+///    тихие согласные и шёпот, в отличие от жёсткого абсолютного порога `-35 dB`.
+/// 2) Каскадно сжимает ровно столько, сколько нужно для попадания в `target_dur`:
+///    - Шаг A: подрезает лишнюю ведущую/хвостовую тишину (оставляя 30мс спереди и 50мс сзади).
+///    - Шаг B: пропорционально сжимает длинные паузы (> 300мс) с нижним пределом 130мс.
+///    - Шаг C: если дефицит остался — пропорционально сжимает средние паузы (120–300мс) до 70мс.
+/// Короткие микро-паузы (< 120мс) сохраняются нетронутыми. Стыки делаются по Zero-Crossing с 5мс кроссфейдом.
+pub fn squeeze_internal_pauses_to_target(
     samples: &[f32],
     sr: u32,
-    target_max_pause_ms: f64,
+    target_dur_s: f64,
 ) -> Vec<f32> {
     if samples.is_empty() || sr == 0 {
         return samples.to_vec();
     }
+    let total_dur = samples.len() as f64 / sr as f64;
+    let target_samples = ((target_dur_s.max(0.05)) * sr as f64).round() as usize;
+    if samples.len() <= target_samples || total_dur <= target_dur_s + 0.01 {
+        return samples.to_vec();
+    }
+    let mut deficit = samples.len() - target_samples;
+
     let win_len = ((sr as f64 * 0.010).round() as usize).max(1); // 10 мс окно
     let n_wins = samples.len() / win_len;
-    if n_wins < 3 {
+    if n_wins < 6 {
         return samples.to_vec();
     }
 
-    // Порог тишины: -35 dB -> amp ~ 0.01778
-    let silence_threshold = 0.01778f32;
-
-    // Рассчитываем RMS для каждого 10 мс окна
-    let mut is_speech: Vec<bool> = Vec::with_capacity(n_wins);
+    // Покадровый RMS (10мс) для адаптивного порога речи.
+    let mut energies: Vec<f32> = Vec::with_capacity(n_wins);
     for w in 0..n_wins {
         let start = w * win_len;
-        let end = start + win_len;
-        let slice = &samples[start..end];
+        let slice = &samples[start..start + win_len];
         let sum_sq: f32 = slice.iter().map(|&s| s * s).sum();
-        let rms = (sum_sq / win_len as f32).sqrt();
-        is_speech.push(rms >= silence_threshold);
+        energies.push((sum_sq / win_len as f32).sqrt());
     }
+    let mut sorted = energies.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let noise_floor = sorted[((sorted.len() - 1) as f64 * 0.15) as usize];
+    let peak_rms = sorted[((sorted.len() - 1) as f64 * 0.95) as usize];
+    if peak_rms < 0.004 {
+        return samples.to_vec(); // практически полная тишина
+    }
+    let speech_thresh = (noise_floor * 2.5).max(peak_rms * 0.08).clamp(0.004, 0.025);
 
-    // Находим первое и последнее речевые окна
+    let mut is_speech: Vec<bool> = energies.iter().map(|&e| e >= speech_thresh).collect();
+
+    // Hangover 20мс (2 окна) после каждого речевого окна — защищает хвосты тихих согласных (с/ш/ф/т/к).
+    let mut speech_expanded = is_speech.clone();
+    for w in 0..n_wins {
+        if is_speech[w] {
+            for k in 1..=2 {
+                if w + k < n_wins {
+                    speech_expanded[w + k] = true;
+                }
+            }
+        }
+    }
+    is_speech = speech_expanded;
+
     let first_speech = match is_speech.iter().position(|&s| s) {
         Some(pos) => pos,
-        None => return samples.to_vec(), // всё аудио — тишина, ничего не трогаем
+        None => return samples.to_vec(),
     };
     let last_speech = match is_speech.iter().rposition(|&s| s) {
         Some(pos) => pos,
         None => return samples.to_vec(),
     };
 
-    let min_pause_wins = ((0.070f64 / 0.010f64).round() as usize).max(1); // 70 мс = 7 окон
-    let target_pause_samples = ((sr as f64 * target_max_pause_ms / 1000.0).round() as usize).max(1);
-    let xfade_samples = ((sr as f64 * 0.005).round() as usize).min(target_pause_samples / 2).max(1); // 5 мс
-    let zc_radius = ((sr as f64 * 0.004).round() as usize).max(1); // 4 мс радиус поиска нуля
+    // Шаг A: ведущая/хвостовая тишина (оставляем 30мс спереди и 50мс сзади).
+    let keep_lead_samples = ((sr as f64 * 0.030).round() as usize).min(first_speech * win_len);
+    let keep_tail_samples = ((sr as f64 * 0.050).round() as usize).min(samples.len().saturating_sub((last_speech + 1) * win_len));
+    let lead_cut_max = (first_speech * win_len).saturating_sub(keep_lead_samples);
+    let lead_cut = lead_cut_max.min(deficit);
+    deficit = deficit.saturating_sub(lead_cut);
+    let raw_end_after_speech = (last_speech + 1) * win_len;
+    let tail_cut_max = samples.len().saturating_sub(raw_end_after_speech + keep_tail_samples);
+    let tail_cut = tail_cut_max.min(deficit);
+    deficit = deficit.saturating_sub(tail_cut);
 
-    let mut out: Vec<f32> = Vec::with_capacity(samples.len());
+    // Собираем внутренние паузы: (start_sample, end_sample).
+    let mut pauses: Vec<(usize, usize)> = Vec::new();
+    let mut cur = first_speech;
+    while cur <= last_speech {
+        if is_speech[cur] {
+            cur += 1;
+            continue;
+        }
+        let p_start = cur;
+        while cur <= last_speech && !is_speech[cur] {
+            cur += 1;
+        }
+        pauses.push((p_start * win_len, cur * win_len));
+    }
 
-    // Ведущая тишина (до first_speech) добавляется как есть
-    let leading_end = first_speech * win_len;
-    out.extend_from_slice(&samples[..leading_end]);
+    let long_min = ((sr as f64 * 0.300).round() as usize).max(1);
+    let long_floor = ((sr as f64 * 0.130).round() as usize).max(1);
+    let med_min = ((sr as f64 * 0.120).round() as usize).max(1);
+    let med_floor = ((sr as f64 * 0.070).round() as usize).max(1);
 
-    // Проходим по сегментам от first_speech до last_speech
-    let mut cur_win = first_speech;
-    while cur_win <= last_speech {
-        if is_speech[cur_win] {
-            // Накапливаем связный кусок речи
-            let spk_start = cur_win * win_len;
-            while cur_win <= last_speech && is_speech[cur_win] {
-                cur_win += 1;
-            }
-            let spk_end = if cur_win <= last_speech {
-                cur_win * win_len
-            } else {
-                (last_speech + 1) * win_len
-            };
-            out.extend_from_slice(&samples[spk_start..spk_end]);
-        } else {
-            // Внутренняя пауза
-            let pause_start_win = cur_win;
-            while cur_win <= last_speech && !is_speech[cur_win] {
-                cur_win += 1;
-            }
-            let pause_len_wins = cur_win - pause_start_win;
-            let pause_raw_start = pause_start_win * win_len;
-            let pause_raw_end = cur_win * win_len;
-            let pause_raw_len = pause_raw_end - pause_raw_start;
+    let mut cut_amounts: Vec<usize> = vec![0; pauses.len()];
 
-            if pause_len_wins >= min_pause_wins && pause_raw_len > target_pause_samples + xfade_samples {
-                // Сжимаем паузу до target_pause_samples с привязкой к Zero-Crossing и 5мс косинусным кроссфейдом
-                let half_target = target_pause_samples / 2;
-                let raw_p1_end = pause_raw_start + half_target;
-                let raw_p2_start = pause_raw_end.saturating_sub(half_target + xfade_samples);
-
-                // Ищем ближайшие нули формы волны для бесшовного стыка
-                let p1_end = find_nearest_zero_crossing(samples, raw_p1_end, zc_radius);
-                let p2_start = find_nearest_zero_crossing(samples, raw_p2_start, zc_radius);
-
-                // Добавляем первую часть сжатой паузы (за вычетом зоны кроссфейда)
-                let p1_clean_end = p1_end.saturating_sub(xfade_samples);
-                out.extend_from_slice(&samples[pause_raw_start..p1_clean_end.min(samples.len())]);
-
-                // Equal-Power косинусный кроссфейд стыка (xfade_samples)
-                for i in 0..xfade_samples {
-                    let alpha = i as f32 / xfade_samples as f32;
-                    let ease = 0.5 - 0.5 * (std::f32::consts::PI * alpha).cos();
-                    let s1 = samples.get(p1_clean_end + i).copied().unwrap_or(0.0);
-                    let s2 = samples.get(p2_start + i).copied().unwrap_or(0.0);
-                    out.push((1.0 - ease) * s1 + ease * s2);
+    // Шаг B: пропорциональное сжатие длинных пауз (> 300мс) до пола 130мс.
+    if deficit > 0 {
+        let long_room: usize = pauses
+            .iter()
+            .filter(|(s, e)| e.saturating_sub(*s) > long_min)
+            .map(|(s, e)| e.saturating_sub(*s).saturating_sub(long_floor))
+            .sum();
+        if long_room > 0 {
+            let take_frac = (deficit as f64 / long_room as f64).min(1.0);
+            for (idx, (s, e)) in pauses.iter().enumerate() {
+                let len = e.saturating_sub(*s);
+                if len > long_min {
+                    let room = len.saturating_sub(long_floor);
+                    let cut = ((room as f64 * take_frac).round() as usize).min(room).min(deficit);
+                    cut_amounts[idx] += cut;
+                    deficit = deficit.saturating_sub(cut);
                 }
-
-                // Добавляем вторую часть сжатой паузы
-                let p2_clean_start = p2_start + xfade_samples;
-                if p2_clean_start < pause_raw_end && p2_clean_start < samples.len() {
-                    out.extend_from_slice(&samples[p2_clean_start..pause_raw_end.min(samples.len())]);
-                }
-            } else {
-                // Короткая пауза (<70 мс) — оставляем без изменений
-                out.extend_from_slice(&samples[pause_raw_start..pause_raw_end.min(samples.len())]);
             }
         }
     }
 
-    // Хвостовая часть (после last_speech) добавляется как есть
-    let tail_start = (last_speech + 1) * win_len;
-    if tail_start < samples.len() {
-        out.extend_from_slice(&samples[tail_start..]);
+    // Шаг C: пропорциональное сжатие средних пауз (120–300мс) до пола 70мс, только если дефицит остался.
+    if deficit > 0 {
+        let med_room: usize = pauses
+            .iter()
+            .enumerate()
+            .filter(|(_, (s, e))| {
+                let len = e.saturating_sub(*s);
+                len >= med_min && len <= long_min
+            })
+            .map(|(idx, (s, e))| e.saturating_sub(*s).saturating_sub(med_floor).saturating_sub(cut_amounts[idx]))
+            .sum();
+        if med_room > 0 {
+            let take_frac = (deficit as f64 / med_room as f64).min(1.0);
+            for (idx, (s, e)) in pauses.iter().enumerate() {
+                let len = e.saturating_sub(*s);
+                if len >= med_min && len <= long_min {
+                    let room = len.saturating_sub(med_floor).saturating_sub(cut_amounts[idx]);
+                    let cut = ((room as f64 * take_frac).round() as usize).min(room).min(deficit);
+                    cut_amounts[idx] += cut;
+                    deficit = deficit.saturating_sub(cut);
+                }
+            }
+        }
     }
 
+    let xfade_base = ((sr as f64 * 0.005).round() as usize).max(1); // 5 мс
+    let zc_radius = ((sr as f64 * 0.004).round() as usize).max(1); // 4 мс
+    let mut out: Vec<f32> = Vec::with_capacity(samples.len());
+    let mut cursor = lead_cut;
+
+    for (idx, &(p_start, p_end)) in pauses.iter().enumerate() {
+        let cut = cut_amounts[idx];
+        if cut == 0 {
+            continue;
+        }
+        let p_len = p_end.saturating_sub(p_start);
+        let kept = p_len.saturating_sub(cut);
+        let xfade = xfade_base.min(kept / 2).max(1);
+        if kept <= xfade * 2 + 2 {
+            continue;
+        }
+        let half = kept / 2;
+        let raw_p1_end = p_start + half;
+        let raw_p2_start = p_end.saturating_sub(half + xfade);
+        let p1_end = find_nearest_zero_crossing(samples, raw_p1_end, zc_radius);
+        let p2_start = find_nearest_zero_crossing(samples, raw_p2_start, zc_radius);
+        let p1_clean_end = p1_end.saturating_sub(xfade).max(cursor).min(samples.len());
+
+        out.extend_from_slice(&samples[cursor..p1_clean_end]);
+        for i in 0..xfade {
+            let alpha = i as f32 / xfade as f32;
+            let ease = 0.5 - 0.5 * (std::f32::consts::PI * alpha).cos();
+            let s1 = samples.get(p1_clean_end + i).copied().unwrap_or(0.0);
+            let s2 = samples.get(p2_start + i).copied().unwrap_or(0.0);
+            out.push((1.0 - ease) * s1 + ease * s2);
+        }
+        cursor = (p2_start + xfade).min(p_end).min(samples.len());
+    }
+
+    let final_end = samples.len().saturating_sub(tail_cut);
+    if cursor < final_end {
+        out.extend_from_slice(&samples[cursor..final_end]);
+    }
     out
 }
 
-/// Прочитать WAV -> сжать межсловные паузы -> записать в dst_wav -> вернуть (dst_wav, duration_s).
+/// Прочитать WAV -> пропорционально сжать тишину/паузы под `target_dur_s` -> записать в `dst_wav` -> вернуть `(dst_wav, duration_s)`.
 pub fn squeeze_internal_pauses_wav(
     src_wav: &Path,
     dst_wav: &Path,
-    target_max_pause_ms: f64,
+    target_dur_s: f64,
 ) -> Result<(PathBuf, f64), String> {
     let (samples, sr) = crate::wavio::read_mono_f32(src_wav)?;
-    let squeezed = squeeze_internal_pauses(&samples, sr, target_max_pause_ms);
+    let squeezed = squeeze_internal_pauses_to_target(&samples, sr, target_dur_s);
     crate::wavio::write_mono_f32(dst_wav, &squeezed, sr)?;
     let dur = squeezed.len() as f64 / sr as f64;
     Ok((dst_wav.to_path_buf(), dur))
@@ -581,19 +595,6 @@ pub fn duck_envelope_file(src_audio: &Path, blocks: &[SpeechBlock], duck_db: f64
         }
     }
     crate::wavio::write_audio_f32(out, &ducked, sr)
-}
-
-/// Акустическое согласование пространства (Scene Spatial Reverb):
-/// Насыщает сухой студийный голос тонкими ранними отражениями (Early Reflections, decay ~0.08с, wet -24 dB).
-/// Устраняет эффект «голоса из радиобудки» и естественно сажает диктора в видеоряд без металлического звона и свиста.
-pub fn apply_spatial_reverb(src_wav: &Path, dst_wav: &Path) -> Result<(), String> {
-    let af = "aformat=channel_layouts=stereo,aecho=0.85:0.65:14|28:0.06|0.03,volume=0.98";
-    run_ff(&[
-        OsStr::new("-y"),
-        OsStr::new("-i"), src_wav.as_os_str(),
-        OsStr::new("-af"), OsStr::new(af),
-        dst_wav.as_os_str(),
-    ])
 }
 
 /// Гибридный 3-трековый микшинг для профессионального UN Voice-Over:
@@ -1778,45 +1779,43 @@ mod pause_squeeze_tests {
     #[test]
     fn squeezes_internal_long_pauses_only() {
         let sr = 1000u32; // 1000 samples/sec -> 10 samples per 10ms window
-        // Строим сигнал:
         // 0.0 .. 0.1с (100 samples) -> звук (амплитуда 0.5)
-        // 0.1 .. 0.4с (300 samples = 300 мс) -> длинная пауза (тишина 0.0)
-        // 0.4 .. 0.5с (100 samples) -> звук (амплитуда 0.5)
+        // 0.1 .. 0.6с (500 samples = 500 мс) -> длинная пауза (>300мс)
+        // 0.6 .. 0.7с (100 samples) -> звук (амплитуда 0.5)
         let mut samples = Vec::new();
         samples.extend(vec![0.5f32; 100]); // word 1: 100ms
-        samples.extend(vec![0.0f32; 300]); // pause: 300ms (>70ms)
+        samples.extend(vec![0.0f32; 500]); // pause: 500ms
         samples.extend(vec![0.5f32; 100]); // word 2: 100ms
 
-        assert_eq!(samples.len(), 500);
+        assert_eq!(samples.len(), 700);
 
-        // Сжимаем паузу до 40 мс (40 samples при sr=1000)
-        let squeezed = squeeze_internal_pauses(&samples, sr, 40.0);
+        // Целевая длительность 0.40с -> сжимает длинную паузу пропорционально под дефицит ~300мс
+        let squeezed = squeeze_internal_pauses_to_target(&samples, sr, 0.40);
 
-        // Ожидаем ~240 samples (100 + 40 + 100) вместо 500
-        assert!(squeezed.len() < 300, "len was {}", squeezed.len());
-        assert!(squeezed.len() >= 220, "len was {}", squeezed.len());
+        assert!(squeezed.len() <= 450, "len was {}", squeezed.len());
+        assert!(squeezed.len() >= 360, "len was {}", squeezed.len());
     }
 
     #[test]
     fn keeps_short_pauses_untouched() {
         let sr = 1000u32;
-        // Короткая пауза 50 мс (< 70 мс)
+        // Короткая пауза 50 мс (< 120 мс)
         let mut samples = Vec::new();
         samples.extend(vec![0.5f32; 100]); // word 1: 100ms
-        samples.extend(vec![0.0f32; 50]);  // pause: 50ms (<70ms)
+        samples.extend(vec![0.0f32; 50]);  // pause: 50ms (<120ms)
         samples.extend(vec![0.5f32; 100]); // word 2: 100ms
 
-        let squeezed = squeeze_internal_pauses(&samples, sr, 40.0);
+        let squeezed = squeeze_internal_pauses_to_target(&samples, sr, 0.15);
         assert_eq!(squeezed.len(), samples.len());
     }
 
     #[test]
     fn empty_or_pure_silence_returns_as_is() {
-        let empty = squeeze_internal_pauses(&[], 16000, 40.0);
+        let empty = squeeze_internal_pauses_to_target(&[], 16000, 0.5);
         assert!(empty.is_empty());
 
         let silence = vec![0.0f32; 1000];
-        let res = squeeze_internal_pauses(&silence, 1000, 40.0);
+        let res = squeeze_internal_pauses_to_target(&silence, 1000, 0.5);
         assert_eq!(res.len(), 1000);
     }
 
@@ -1997,7 +1996,7 @@ mod pause_squeeze_tests {
     }
 
     #[test]
-    fn test_time_stretch_atempo_and_rubberband() {
+    fn test_time_stretch_atempo() {
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 16_000,
@@ -2007,7 +2006,6 @@ mod pause_squeeze_tests {
         let src = std::env::temp_dir().join(format!("test_ts_src_{}.wav", std::process::id()));
         let dst_atempo_fast = std::env::temp_dir().join(format!("test_ts_atempo_fast_{}.wav", std::process::id()));
         let dst_atempo_slow = std::env::temp_dir().join(format!("test_ts_atempo_slow_{}.wav", std::process::id()));
-        let dst_rb = std::env::temp_dir().join(format!("test_ts_rb_{}.wav", std::process::id()));
         {
             let mut writer = hound::WavWriter::create(&src, spec).unwrap();
             for i in 0..16000 {
@@ -2016,31 +2014,51 @@ mod pause_squeeze_tests {
             }
             writer.finalize().unwrap();
         }
-        // 1. Тест базового atempo (use_rubberband = false)
         // Ускорение в 1.25x -> файл должен стать короче (~0.80 сек = ~12800 сэмплов)
-        if time_stretch(&src, &dst_atempo_fast, 1.25, false).is_ok() && dst_atempo_fast.is_file() {
+        if time_stretch(&src, &dst_atempo_fast, 1.25).is_ok() && dst_atempo_fast.is_file() {
             let (samples, sr) = crate::wavio::read_mono_f32(&dst_atempo_fast).unwrap();
             assert_eq!(sr, 16_000);
             assert!(samples.len() >= 12000 && samples.len() <= 13500);
             let _ = std::fs::remove_file(&dst_atempo_fast);
         }
         // Замедление в 0.85x -> файл должен стать длиннее (~1.17 сек = ~18823 сэмпла)
-        if time_stretch(&src, &dst_atempo_slow, 0.85, false).is_ok() && dst_atempo_slow.is_file() {
+        if time_stretch(&src, &dst_atempo_slow, 0.85).is_ok() && dst_atempo_slow.is_file() {
             let (samples, sr) = crate::wavio::read_mono_f32(&dst_atempo_slow).unwrap();
             assert_eq!(sr, 16_000);
             assert!(samples.len() >= 18000 && samples.len() <= 19500);
             let _ = std::fs::remove_file(&dst_atempo_slow);
         }
-        // 2. Тест Rubberband (use_rubberband = true) если поддерживается сборкой FFmpeg
-        if check_rubberband_support() {
-            if time_stretch(&src, &dst_rb, 1.25, true).is_ok() && dst_rb.is_file() {
-                let (samples, sr) = crate::wavio::read_mono_f32(&dst_rb).unwrap();
-                assert_eq!(sr, 16_000);
-                assert!(samples.len() >= 12000 && samples.len() <= 13500);
-                let _ = std::fs::remove_file(&dst_rb);
-            }
-        }
         let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn test_squeeze_internal_pauses_proportional_and_edges() {
+        let sr = 16_000u32;
+        let tone = |dur_s: f64, amp: f32| -> Vec<f32> {
+            let n = (dur_s * sr as f64).round() as usize;
+            (0..n)
+                .map(|i| amp * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin())
+                .collect()
+        };
+        let silence = |dur_s: f64| vec![0.0f32; (dur_s * sr as f64).round() as usize];
+
+        // 0.20s lead + 0.40s quiet speech (peak 0.05) + 0.60s pause + 0.40s speech + 0.20s tail = 1.80s
+        let mut s = Vec::new();
+        s.extend(silence(0.20));
+        s.extend(tone(0.40, 0.05));
+        s.extend(silence(0.60));
+        s.extend(tone(0.40, 0.05));
+        s.extend(silence(0.20));
+
+        // Deficit = 0.20s -> should trim lead/tail (~0.27s available) and keep internal pause untouched.
+        let out_edge = squeeze_internal_pauses_to_target(&s, sr, 1.60);
+        let dur_edge = out_edge.len() as f64 / sr as f64;
+        assert!((dur_edge - 1.60).abs() < 0.06, "dur_edge={dur_edge}");
+
+        // Deficit = 0.50s -> trims edges + proportionally compresses the long 0.60s pause.
+        let out_pause = squeeze_internal_pauses_to_target(&s, sr, 1.30);
+        let dur_pause = out_pause.len() as f64 / sr as f64;
+        assert!((dur_pause - 1.30).abs() < 0.06, "dur_pause={dur_pause}");
     }
 }
 
