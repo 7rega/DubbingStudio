@@ -15,7 +15,7 @@ import BridgeHost from "./components/BridgeHost";
 import { PROJECT_CHANGED, type ChangeNotice } from "./lib/mcpBridge";
 import { stripHiggsTags } from "./components/HiggsTagMenu";
 import { useVideoLifecycle, type SeekRequest } from "./hooks/useVideoLifecycle";
-import { decimatePeaks, clampTime, computeFallbackPeaks, computeVisibleTimeTicks } from "./lib/timelineUtils";
+import { decimatePeaks, clampTime, computeFallbackPeaks, computeVisibleTimeTicks, findNextSegment, findPrevSegment } from "./lib/timelineUtils";
 import { usePlaybackStore } from "./lib/playbackStore";
 import { SubtitleListPane } from "./components/SubtitleListPane";
 import { TiledWaveformTrack, TimelinePlayhead, TimelineSegmentBlock, TimelineVocalDelimiter } from "./components/TimelineParts";
@@ -4828,7 +4828,9 @@ function Editor() {
 
 
   const playEndRef = useRef<number>(Infinity);                        // stop time for single-phrase playback (Infinity = full)
-  const pendingPlayOnSeekedRef = useRef<boolean>(false);              // Smart Seek-then-Play: flag to launch once video frame is ready
+  const pendingSeekIdRef = useRef<number | null>(null);               // Smart Seek-then-Play: expected seekRequest.id before starting playback
+  const playTargetTimeRef = useRef<number | null>(null);              // explicit audio start time for the next play session
+  const [playToken, setPlayToken] = useState(0);                      // monotonic token forcing <audio> restart even if React batches play: true -> false -> true
   const [dubRev, setDubRev] = useState(0);                            // dub-audio cache-buster — bumped ONLY when the dub track is re-rendered (regen/export), NOT on every edit, so live edits don't reload <audio> mid-playback
 
   useEffect(() => {
@@ -4887,12 +4889,25 @@ function Editor() {
     setRendered(false);
     if (a && hasDubTrack) {
       a.volume = effectiveVol;
-      a.currentTime = scrubRef.current;   // свежее значение через ref (не stale-замыкание)
+      const targetTime = playTargetTimeRef.current ?? scrubRef.current;
+      playTargetTimeRef.current = null;
+      if (Math.abs(a.currentTime - targetTime) > 0.02 || a.seeking) {
+        try {
+          a.currentTime = targetTime;
+        } catch {
+          /* ignore */
+        }
+      }
       a.play()
         .then(() => {
           audioPlayingRef.current = true;
         })
-        .catch((err) => {
+        .catch((err: unknown) => {
+          const e = err as { name?: string } | null;
+          if (e?.name === "AbortError") {
+            // Прервано новым pause()/seek() при быстром переключении фраз — НЕ отключаем дорожку дубляжа
+            return;
+          }
           console.warn("Dub audio playback failed, falling back to video audio:", err);
           audioPlayingRef.current = false;
           setAudioErr(true);
@@ -4901,7 +4916,7 @@ function Editor() {
       audioPlayingRef.current = false;
     }
 
-  }, [play, hasDubTrack, currentAudioSrc]);
+  }, [play, playToken, hasDubTrack, currentAudioSrc]);
 
   // Контроль завершения фразы строго по часам звука (Audio as Master, 60/120 FPS):
   // Звук — единственный арбитр окончания реплики, ни один слог не обрезается.
@@ -4915,7 +4930,7 @@ function Editor() {
 
     const checkAudioEnd = () => {
       if (!running) return;
-      if (a && !a.paused) {
+      if (a && !a.paused && !a.seeking && pendingSeekIdRef.current === null) {
         if (a.currentTime >= playEndRef.current) {
           running = false;
           a.pause();
@@ -4931,7 +4946,7 @@ function Editor() {
       running = false;
       if (animId !== null) cancelAnimationFrame(animId);
     };
-  }, [play, hasDubTrack]);
+  }, [play, playToken, hasDubTrack]);
 
   // Text-cursor split helper (Ctrl+Enter / Ctrl+K in text area)
   const handleSplitAtTextCursor = async (seg: Project["segments"][number], textarea: HTMLTextAreaElement) => {
@@ -5611,39 +5626,44 @@ function Editor() {
       setIsRegrouping(false);
     }
   }
-  function playFull() {                                               // bottom-bar Play: play the whole dub from the playhead
-    pendingPlayOnSeekedRef.current = false;
+  function clearPendingPlay() {
+    pendingSeekIdRef.current = null;
     if (playSafetyTimerRef.current) {
       clearTimeout(playSafetyTimerRef.current);
       playSafetyTimerRef.current = null;
     }
+  }
+  function playFull() {                                               // bottom-bar Play: play the whole dub from the playhead
+    clearPendingPlay();
     const a = audioRef.current;
     if (play) { setPlay(false); return; }
     playEndRef.current = Infinity;
-    if (a && hasDubTrack) a.currentTime = scrubRef.current;
+    const curTime = scrubRef.current;
+    playTargetTimeRef.current = curTime;
+    if (a && hasDubTrack) a.currentTime = curTime;
     setPlay(true);
+    setPlayToken((x) => x + 1);
   }
   function playSeg(seg: Project["segments"][number]) {               // play JUST this phrase's TTS [start, end]
-    if (playSafetyTimerRef.current) {
-      clearTimeout(playSafetyTimerRef.current);
-      playSafetyTimerRef.current = null;
-    }
+    clearPendingPlay();
     const a = audioRef.current;
     playEndRef.current = seg.end;
     const curProj = useStore.getState().project || p;
     const clamped = clampTime(seg.start, curProj.meta.duration || seg.start);
+    playTargetTimeRef.current = clamped;
     if (a && hasDubTrack) {
       if (!a.paused) a.pause();
       a.currentTime = clamped;
     }
     usePlaybackStore.getState().setScrub(clamped, curProj.segments);
     scrubRef.current = clamped;
-    setSeekRequest({ id: ++seekSeqRef.current, time: clamped });
+    const seekId = ++seekSeqRef.current;
+    setSeekRequest({ id: seekId, time: clamped });
     setRendered(false);
 
     if (audioOnly) {
-      pendingPlayOnSeekedRef.current = false;
       setPlay(true);
+      setPlayToken((x) => x + 1);
       return;
     }
 
@@ -5651,35 +5671,31 @@ function Editor() {
       setPlay(false);
     }
 
-    // «Умный старт»: дожидаемся готовности кадра видео (события seeked) или стартуем по страховочному таймауту 300 мс
-    pendingPlayOnSeekedRef.current = true;
+    // «Умный старт»: дожидаемся готовности кадра видео именно для этого seekId или стартуем по таймауту 300 мс
+    pendingSeekIdRef.current = seekId;
     playSafetyTimerRef.current = setTimeout(() => {
       playSafetyTimerRef.current = null;
-      if (pendingPlayOnSeekedRef.current) {
-        pendingPlayOnSeekedRef.current = false;
+      if (pendingSeekIdRef.current === seekId) {
+        pendingSeekIdRef.current = null;
+        playTargetTimeRef.current = clamped;
         setPlay(true);
+        setPlayToken((x) => x + 1);
       }
     }, 300);
   }
 
-  const handleVideoSeeked = () => {
-    if (pendingPlayOnSeekedRef.current) {
-      pendingPlayOnSeekedRef.current = false;
-      if (playSafetyTimerRef.current) {
-        clearTimeout(playSafetyTimerRef.current);
-        playSafetyTimerRef.current = null;
-      }
-      setPlay(true);
-    }
+  const handleVideoSeeked = (_currentTime: number, seekId?: number | null) => {
+    const expected = pendingSeekIdRef.current;
+    if (expected === null) return;
+    if (seekId != null && seekId !== expected) return;
+    clearPendingPlay();
+    setPlay(true);
+    setPlayToken((x) => x + 1);
   };
 
   // единый seek: скраб вейформы/слайдера + позиция dub-аудио (используется хоткеями, слайдером и вейформой)
   function onSeek(tt: number) {
-    pendingPlayOnSeekedRef.current = false;
-    if (playSafetyTimerRef.current) {
-      clearTimeout(playSafetyTimerRef.current);
-      playSafetyTimerRef.current = null;
-    }
+    clearPendingPlay();
     const curProj = useStore.getState().project || p;
     const clamped = clampTime(tt, curProj.meta.duration || tt);
     setRendered(false);
@@ -5692,24 +5708,28 @@ function Editor() {
   const blockedRef = useRef(() => document.querySelector(".glass-scrim") != null);
   blockedRef.current = () => document.querySelector(".glass-scrim") != null;
 
+  const projectRef = useRef(p);
+  projectRef.current = p;
+  const playSegRef = useRef(playSeg);
+  playSegRef.current = playSeg;
+
   const jumpNextSegment = useCallback(() => {
-    const cur = scrubRef.current;
-    const sorted = [...p.segments].sort((a, b) => a.start - b.start);
-    const next = sorted.find((s) => s.start > cur + 0.05);
+    const curProj = useStore.getState().project || projectRef.current;
+    const { activeSegId } = usePlaybackStore.getState();
+    const next = findNextSegment(curProj.segments, scrubRef.current, activeSegId);
     if (next) {
-      playSeg(next);
+      playSegRef.current(next);
     }
-  }, [p.segments]);
+  }, []);
 
   const jumpPrevSegment = useCallback(() => {
-    const cur = scrubRef.current;
-    const sorted = [...p.segments].sort((a, b) => a.start - b.start);
-    const prevList = sorted.filter((s) => s.start < cur - 0.2);
-    const prev = prevList.at(-1) || sorted[0];
+    const curProj = useStore.getState().project || projectRef.current;
+    const { activeSegId } = usePlaybackStore.getState();
+    const prev = findPrevSegment(curProj.segments, scrubRef.current, activeSegId);
     if (prev) {
-      playSeg(prev);
+      playSegRef.current(prev);
     }
-  }, [p.segments]);
+  }, []);
 
   useMediaHotkeys({
     enabled: true, duration: p.meta.duration || 0, scrubRef, seek: onSeek,
@@ -6178,11 +6198,17 @@ function Editor() {
                     // Если дорожка дубляжа активна, ЗВУК является эталоном времени для завершения фразы.
                     // Видео контролирует окончание фразы только в режиме без дубляжа (чистый видеорежим).
                     if (!hasDubTrack) {
-                      if (t >= playEndRef.current) {
+                      if (pendingSeekIdRef.current === null && t >= playEndRef.current) {
                         setPlay(false);
                         return;
                       }
-                    } else if (audioRef.current && audioPlayingRef.current && !audioRef.current.paused) {
+                    } else if (
+                      pendingSeekIdRef.current === null &&
+                      audioRef.current &&
+                      audioPlayingRef.current &&
+                      !audioRef.current.paused &&
+                      !audioRef.current.seeking
+                    ) {
                       const drift = audioRef.current.currentTime - t;
                       const now = performance.now();
                       if (Math.abs(drift) > 0.18 && now - lastAvSyncRef.current > 800) {
@@ -6195,11 +6221,13 @@ function Editor() {
                   }}
                   onSeeked={handleVideoSeeked}
                   onEnded={() => {
+                    clearPendingPlay();
                     audioPlayingRef.current = false;
                     audioRef.current?.pause();
                     setPlay(false);
                   }}
                   onMediaError={() => {
+                    clearPendingPlay();
                     audioPlayingRef.current = false;
                     audioRef.current?.pause();
                     setPlay(false);
@@ -6647,8 +6675,9 @@ function Editor() {
               ref={audioRef}
               src={hasDubTrack ? currentAudioSrc : undefined}
               onTimeUpdate={(e) => {
-                if (!play) return;
+                if (!play || pendingSeekIdRef.current !== null || e.currentTarget.seeking) return;
                 if (e.currentTarget.currentTime >= playEndRef.current) {
+                  e.currentTarget.pause();
                   setPlay(false);
                 }
               }}
@@ -10187,26 +10216,26 @@ function TranscriptView() {
   });
   useEffect(() => { scrubRef.current = scrub; }, [scrub]);          // свежий scrub для хоткеев
 
+  const seekRef = useRef(seek);
+  seekRef.current = seek;
+  const segmentsRef = useRef(p.segments);
+  segmentsRef.current = p.segments;
+
   const jumpNextSegment = useCallback(() => {
-    const cur = scrubRef.current;
-    const sorted = [...p.segments].sort((a, b) => a.start - b.start);
-    const next = sorted.find((s) => s.start > cur + 0.05);
+    const next = findNextSegment(segmentsRef.current, scrubRef.current);
     if (next) {
-      seek(next.start);
+      seekRef.current(next.start);
       setPlay(true);
     }
-  }, [p.segments]);
+  }, []);
 
   const jumpPrevSegment = useCallback(() => {
-    const cur = scrubRef.current;
-    const sorted = [...p.segments].sort((a, b) => a.start - b.start);
-    const prevList = sorted.filter((s) => s.start < cur - 0.2);
-    const prev = prevList.at(-1) || sorted[0];
+    const prev = findPrevSegment(segmentsRef.current, scrubRef.current);
     if (prev) {
-      seek(prev.start);
+      seekRef.current(prev.start);
       setPlay(true);
     }
-  }, [p.segments]);
+  }, []);
 
   useMediaHotkeys({                                                 // громкости нет -> ↑/↓ пропущены (setVol не задан)
     enabled: true, duration: p.meta.duration || 0, scrubRef, seek,

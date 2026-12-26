@@ -26,7 +26,7 @@ type Props = {
   playbackRate?: number;
   seekRequest?: SeekRequest | null;
   onTimeUpdate?: (currentTime: number) => void;
-  onSeeked?: (currentTime: number) => void;
+  onSeeked?: (currentTime: number, seekId?: number | null) => void;
   onEnded?: () => void;
   onMediaError?: () => void;
   onChanged: (fresh: Project) => void;

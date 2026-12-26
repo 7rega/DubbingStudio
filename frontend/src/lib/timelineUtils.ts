@@ -175,6 +175,84 @@ export function findActiveSegmentIndex(
 }
 
 /**
+ * Returns the next segment in chronological order relative to the current time / active segment.
+ * If the playhead is inside a segment, advances to the very next segment in sorted order
+ * (so overlapping phrases never stall navigation).
+ */
+export function findNextSegment<T extends TimeSegmentBounds>(
+  segments: ReadonlyArray<T>,
+  cur: number,
+  activeSegId?: string | null
+): T | null {
+  if (segments.length === 0) return null;
+  const sorted = [...segments].sort((a, b) => a.start - b.start || a.end - b.end);
+  const safeCur = Number.isFinite(cur) ? cur : 0;
+
+  let currentIdx = -1;
+  if (activeSegId) {
+    const idx = sorted.findIndex((s) => s.id === activeSegId);
+    if (idx >= 0) {
+      const s = sorted[idx];
+      if (safeCur >= s.start - 0.05 && safeCur < s.end + 0.05) {
+        currentIdx = idx;
+      }
+    }
+  }
+  if (currentIdx < 0) {
+    currentIdx = sorted.findIndex((s) => safeCur >= s.start && safeCur < s.end);
+  }
+
+  if (currentIdx >= 0) {
+    return currentIdx + 1 < sorted.length ? sorted[currentIdx + 1] : null;
+  }
+
+  return sorted.find((s) => s.start > safeCur + 0.05) ?? null;
+}
+
+/**
+ * Returns the previous segment in chronological order relative to the current time / active segment.
+ * Pressing Previous anywhere inside segment `i` always jumps directly to segment `i - 1`
+ * (or stays on `sorted[0]` if already on the first segment).
+ */
+export function findPrevSegment<T extends TimeSegmentBounds>(
+  segments: ReadonlyArray<T>,
+  cur: number,
+  activeSegId?: string | null
+): T | null {
+  if (segments.length === 0) return null;
+  const sorted = [...segments].sort((a, b) => a.start - b.start || a.end - b.end);
+  const safeCur = Number.isFinite(cur) ? cur : 0;
+
+  let currentIdx = -1;
+  if (activeSegId) {
+    const idx = sorted.findIndex((s) => s.id === activeSegId);
+    if (idx >= 0) {
+      const s = sorted[idx];
+      if (safeCur >= s.start - 0.05 && safeCur < s.end + 0.05) {
+        currentIdx = idx;
+      }
+    }
+  }
+  if (currentIdx < 0) {
+    currentIdx = sorted.findIndex((s) => safeCur >= s.start && safeCur < s.end);
+  }
+
+  if (currentIdx >= 0) {
+    return currentIdx > 0 ? sorted[currentIdx - 1] : sorted[0];
+  }
+
+  let prev: T | null = null;
+  for (let i = 0; i < sorted.length; i++) {
+    if (sorted[i].start < safeCur - 0.05) {
+      prev = sorted[i];
+    } else {
+      break;
+    }
+  }
+  return prev ?? sorted[0];
+}
+
+/**
  * Computes visible ruler tick timestamps (in seconds) within the current scroll viewport + overscan.
  */
 export function computeVisibleTimeTicks(

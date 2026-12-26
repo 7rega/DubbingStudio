@@ -24,7 +24,7 @@ export interface UseVideoLifecycleOptions {
   muted?: boolean;
   volume?: number;
   onClock?: (currentTime: number) => void;
-  onSeeked?: (currentTime: number) => void;
+  onSeeked?: (currentTime: number, seekId?: number | null) => void;
   onEnded?: () => void;
   onError?: () => void;
 }
@@ -62,6 +62,7 @@ export function useVideoLifecycle({
   const onErrorRef = useRef(onError);
   const desiredTimeRef = useRef(requestedTime);
   const lastHandledSeekId = useRef<number>(-1);
+  const pendingSeekIdRef = useRef<number | null>(null);
   const watchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const frameCallbackIdRef = useRef<number | null>(null);
   const isPlayingIntentRef = useRef(playing);
@@ -223,6 +224,7 @@ export function useVideoLifecycle({
 
     const onTimeUpdate = () => {
       if (generation !== generationRef.current) return;
+      if (v.seeking || pendingSeekIdRef.current !== null) return;
       onClockRef.current?.(v.currentTime);
     };
 
@@ -232,7 +234,10 @@ export function useVideoLifecycle({
 
     const onSeeked = () => {
       if (generation !== generationRef.current) return;
-      onSeekedRef.current?.(v.currentTime);
+      if (v.seeking) return;
+      const completedSeekId = pendingSeekIdRef.current;
+      pendingSeekIdRef.current = null;
+      onSeekedRef.current?.(v.currentTime, completedSeekId);
     };
 
     const onWaiting = () => {
@@ -348,7 +353,7 @@ export function useVideoLifecycle({
 
     const tick = () => {
       if (!running) return;
-      if (v && !v.paused) {
+      if (v && !v.paused && !v.seeking && pendingSeekIdRef.current === null) {
         onClockRef.current?.(v.currentTime);
       }
       if (typeof v.requestVideoFrameCallback === "function") {
@@ -384,13 +389,22 @@ export function useVideoLifecycle({
     desiredTimeRef.current = seekRequest.time;
 
     const v = videoRef.current;
-    if (!v || v.readyState < 1) return;
+    if (!v || v.readyState < 1) {
+      pendingSeekIdRef.current = seekRequest.id;
+      return;
+    }
 
     const target = clampTime(seekRequest.time, v.duration || seekRequest.time);
+    if (Math.abs(v.currentTime - target) <= 0.001 && !v.seeking) {
+      pendingSeekIdRef.current = null;
+      onSeekedRef.current?.(v.currentTime, seekRequest.id);
+      return;
+    }
+    pendingSeekIdRef.current = seekRequest.id;
     try {
       v.currentTime = target;
     } catch {
-      /* ignore */
+      pendingSeekIdRef.current = null;
     }
   }, [seekRequest]);
 

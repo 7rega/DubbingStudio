@@ -7,6 +7,8 @@ import {
   computeFallbackPeaks,
   computeVisibleTileRange,
   findActiveSegmentIndex,
+  findNextSegment,
+  findPrevSegment,
   computeVisibleTimeTicks,
 } from "../src/lib/timelineUtils.ts";
 
@@ -513,6 +515,138 @@ describe("Waveform and Timeline Unit Tests", () => {
       assert.ok(ticks.length > 0 && ticks.length < 15);
       assert.equal(ticks[0], 3595);
       assert.equal(ticks[ticks.length - 1], 3625);
+    });
+  });
+
+  describe("findNextSegment & findPrevSegment (Option 1 navigation)", () => {
+    const segs = [
+      { id: "s0", start: 0, end: 3 },
+      { id: "s1", start: 5, end: 8 },
+      { id: "s2", start: 10, end: 14 },
+    ];
+
+    it("jumps straight to previous phrase from anywhere inside the current phrase", () => {
+      assert.equal(findPrevSegment(segs, 10.0, "s2")?.id, "s1");
+      assert.equal(findPrevSegment(segs, 10.5, "s2")?.id, "s1");
+      assert.equal(findPrevSegment(segs, 13.9, "s2")?.id, "s1");
+      assert.equal(findPrevSegment(segs, 12.2)?.id, "s1");
+    });
+
+    it("handles rapid consecutive Previous jumps across multiple phrases", () => {
+      const p1 = findPrevSegment(segs, 12.0, "s2");
+      assert.equal(p1?.id, "s1");
+      const p2 = findPrevSegment(segs, p1!.start, p1!.id);
+      assert.equal(p2?.id, "s0");
+      const p3 = findPrevSegment(segs, p2!.start, p2!.id);
+      assert.equal(p3?.id, "s0");
+    });
+
+    it("handles gaps, boundaries, unsorted inputs, and overlaps", () => {
+      assert.equal(findPrevSegment(segs, 9.0, null)?.id, "s1");
+      assert.equal(findPrevSegment(segs, 4.0, null)?.id, "s0");
+      assert.equal(findPrevSegment(segs, 20.0, null)?.id, "s2");
+      assert.equal(findPrevSegment([{ id: "a", start: 2, end: 5 }], 0.5, null)?.id, "a");
+      assert.equal(findPrevSegment([], 1.0, null), null);
+
+      const unsorted = [
+        { id: "late", start: 10, end: 12 },
+        { id: "mid", start: 5, end: 8 },
+        { id: "early", start: 1, end: 3 },
+      ];
+      assert.equal(findPrevSegment(unsorted, 11.5)?.id, "mid");
+      assert.equal(findNextSegment(unsorted, 2.0)?.id, "mid");
+      assert.equal(findNextSegment(unsorted, 4.0)?.id, "mid");
+      assert.equal(findNextSegment(unsorted, 11.0), null);
+
+      const overlapping = [
+        { id: "a", start: 0, end: 10 },
+        { id: "b", start: 4, end: 6 },
+        { id: "c", start: 7, end: 9 },
+      ];
+      assert.equal(findNextSegment(overlapping, 0.5, "a")?.id, "b");
+      assert.equal(findPrevSegment(overlapping, 4.5, "b")?.id, "a");
+      assert.equal(findNextSegment(overlapping, 4.5, "b")?.id, "c");
+      assert.equal(findPrevSegment(overlapping, 7.5, "c")?.id, "b");
+    });
+
+    it("ignores stale activeSegId when playhead moved elsewhere", () => {
+      assert.equal(findPrevSegment(segs, 12.0, "s0")?.id, "s1");
+      assert.equal(findNextSegment(segs, 1.0, "s2")?.id, "s1");
+    });
+  });
+
+  describe("Playback switching race guards", () => {
+    it("ignores stale seeked events and restarts audio only for the latest seekId", () => {
+      let pendingSeekId: number | null = null;
+      let play = true;
+      let playToken = 0;
+      let lastStartedToken = -1;
+      let audioPaused = false;
+
+      const startAudioEffect = () => {
+        if (!play || playToken === lastStartedToken) return;
+        lastStartedToken = playToken;
+        audioPaused = false;
+      };
+
+      // Simulate switching phrase while already playing
+      const switchSeg = (seekId: number) => {
+        audioPaused = true;
+        pendingSeekId = seekId;
+      };
+
+      const onVideoSeeked = (seekId: number) => {
+        if (pendingSeekId === null || seekId !== pendingSeekId) return;
+        pendingSeekId = null;
+        play = true;
+        playToken += 1;
+        startAudioEffect();
+      };
+
+      switchSeg(1);
+      switchSeg(2);
+
+      // Late seeked from seekId=1 must be ignored
+      onVideoSeeked(1);
+      assert.equal(audioPaused, true);
+      assert.equal(pendingSeekId, 2);
+
+      // Matching seeked restarts audio even though `play` remained true (batched true -> false -> true)
+      onVideoSeeked(2);
+      assert.equal(audioPaused, false);
+      assert.equal(playToken, 1);
+    });
+
+    it("does not set audioErr on AbortError from interrupted play()", () => {
+      let audioErr = false;
+      const handlePlayRejection = (err: { name?: string }) => {
+        if (err?.name === "AbortError") return;
+        audioErr = true;
+      };
+
+      handlePlayRejection({ name: "AbortError" });
+      assert.equal(audioErr, false);
+
+      handlePlayRejection({ name: "NotSupportedError" });
+      assert.equal(audioErr, true);
+    });
+
+    it("does not terminate playback early while audio is still seeking backward", () => {
+      let play = true;
+      const playEnd = 4.0;
+      const onAudioTimeUpdate = (currentTime: number, seeking: boolean, pendingSeekId: number | null) => {
+        if (!play || pendingSeekId !== null || seeking) return;
+        if (currentTime >= playEnd) play = false;
+      };
+
+      onAudioTimeUpdate(12.0, true, null);
+      assert.equal(play, true);
+
+      onAudioTimeUpdate(12.0, false, 7);
+      assert.equal(play, true);
+
+      onAudioTimeUpdate(4.0, false, null);
+      assert.equal(play, false);
     });
   });
 });
