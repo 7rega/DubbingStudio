@@ -1847,6 +1847,16 @@ fn wait_for_vram_release(progress: &Progress, timeout: Duration, tts_was_loaded:
     }
 }
 
+/// Нужно ли обрабатывать сегмент в цикле build_dub.
+/// В быстром режиме (`synth_only`) берём только dirty/невалидные не-keep сегменты; в полном — все.
+fn should_process_segment(synth_only: bool, is_keep: bool, need_synth: bool) -> bool {
+    if synth_only {
+        !is_keep && need_synth
+    } else {
+        true
+    }
+}
+
 /// Полный аудио-конвейер дубляжа -> путь к new_audio. Порт _build_dub/_regen_dub (TTS+fit+timeline+mix).
 fn build_dub(
     proj: &Project,
@@ -1964,6 +1974,10 @@ fn build_dub(
 
     if dirty_count == 0 {
         emit(progress, "tts", &format!("синтез не требуется: все {} сегментов уже готовы (кэш)", segs.len()));
+        if synth_only {
+            // Быстрый режим: нечего синтезировать — не грузим TTS/референсы и не идём по всему циклу.
+            return Ok(wd.clone());
+        }
     } else {
         emit(progress, "tts", &format!("синтез {dirty_count} из {} сегментов", segs.len()));
     }
@@ -2610,6 +2624,12 @@ fn build_dub(
         let sid = crate::segment_cache::audio_key(s);
         let raw = wd.join(format!("seg_{sid}.wav"));
         let fitp = wd.join(format!("seg_{sid}_fit.wav"));
+        let cur_ckpt = crate::segment_cache::compute_ckpt(s, &paths.tts_engine);
+        let is_valid = raw.is_file() && !s.dirty && s.ckpt.as_deref() == Some(&cur_ckpt);
+        let need_synth = (regen_dub && s.dirty) || !is_valid;
+        if !should_process_segment(synth_only, seg_keep(s), need_synth) {
+            continue;
+        }
         // 'оставить оригинал': вырезаем ИСХОДНУЮ речь сюда, без TTS и без atempo-подгонки (порт _build_dub keep-ветки).
         // Режем СРАЗУ в 24к моно (питон media.trim(..., sr=24000)) — timeline кладёт по sr ПЕРВОГО файла (TTS=24к),
         // без ресемпла; 44.1к-вырез играл бы не на той скорости. Без промежуточного 16к (не терять ВЧ).
@@ -2853,9 +2873,7 @@ fn build_dub(
         let effective_temp: f64 = custom_temp.unwrap_or(user_voice_temp);
 
         // Синтез ТОЛЬКО если сегмент dirty (правился текст/спикер/голос) ИЛИ нет валидного кэша (ckpt).
-        let cur_ckpt = crate::segment_cache::compute_ckpt(s, &paths.tts_engine);
-        let is_valid = raw.is_file() && !s.dirty && s.ckpt.as_deref() == Some(&cur_ckpt);
-        let need_synth = (regen_dub && s.dirty) || !is_valid;
+        // need_synth/cur_ckpt вычислены в начале итерации (чтобы synth_only мог пропустить кэш до тяжёлой работы).
         // Полный провал лестницы на КОРОТКОМ сегменте -> оригинальная реплика вместо артефакта
         // (объявлен на уровне итерации: ниже гейтит и ASR-QC этого сегмента).
         let mut kept_original = false;
@@ -3066,7 +3084,8 @@ fn build_dub(
         let lane = slot_plan[si].lane;
         let onset = s.start + lead_in;
         // Natural: старт фразы фиксирован по оригинальному таймингу — соседние фразы не сдвигаются.
-        let at = if is_natural { onset } else { onset.max(cursors[lane]) };
+        // В synth_only укладка не нужна — тоже считаем от onset, не завися от курсоров пропущенных фраз.
+        let at = if is_natural || synth_only { onset } else { onset.max(cursors[lane]) };
         let nxt = slot_plan[si].next_start;
         let slot_info = dub_core::fit::slot(onset, s.end, at, nxt, &fit_rules);
         let target_slot = slot_info.target;
@@ -3224,9 +3243,30 @@ fn build_dub(
                 // Если лучший дубль — не первый, подменяем raw-файл
                 if best_path != raw {
                     let _ = std::fs::copy(&best_path, &raw);
-                    emit(progress, "tts", &format!("фраза #{}: multi-take — выбран дубль ближе к слоту ({best_score:.2}с отклонение)", fi + 1));
+                    emit(progress, "tts", &format!("фраза #{}: multi-take — выбран дубль ближе к цели ({best_score:.2}с отклонение)", fi + 1));
                 }
             }
+        }
+
+        if synth_only {
+            // Быстрый ресинтез: НЕ подгоняем и НЕ укладываем фразу, не пишем _fit.wav и не считаем
+            // длину-телеметрию. В QC (если включён) попадает только сама dirty-фраза.
+            if !cloud_tts_on && need_synth && !kept_original && !s.tgt_text.trim().is_empty() {
+                qc_list.push((
+                    fi,
+                    usize::MAX, // в synth_only placed не используется
+                    raw.clone(),
+                    s.tgt_text.trim().to_string(),
+                    s.speaker.clone().unwrap_or_else(|| "0".into()),
+                    target_slot,
+                    room_limit,
+                    slot_info.cap,
+                    fitp,
+                    ref_wav.clone(),
+                    ref_text.clone(),
+                ));
+            }
+            continue;
         }
 
         // Единый расчёт слота и потолка через dub_core::fit:
@@ -3525,6 +3565,13 @@ fn build_dub(
                     }
                     let wav = AudiocppEngine::encode_wav(&smp, r, 1);
                     if std::fs::write(raw, &wav).is_ok() {
+                        if synth_only {
+                            // Быстрый ресинтез: обновлён только raw; фит/укладку сделает полный рендер.
+                            let _ = pidx;
+                            fixed = true;
+                            emit(progress, "tts", &format!("QC: фраза #{} пересинтезирована (попытка {})", fi + 1, k + 1));
+                            break;
+                        }
                         // пере-fit в ту же цель/границу с тем же eff_cap, что в основном проходе.
                         if let Ok((nf, nd, emergency_fit)) = fit_to_slot(
                             raw,
@@ -5249,6 +5296,15 @@ mod tests {
         assert_eq!(plans[2].lane, 0);
         assert!((plans[0].next_start - 4.0).abs() < 1e-9, "overlapped phrase keeps room until next same-lane phrase");
         assert!((plans[1].next_start - 4.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn synth_only_skips_cached_and_keep_segments() {
+        assert!(!should_process_segment(true, false, false), "cached phrase must be skipped in synth_only");
+        assert!(!should_process_segment(true, true, true), "keep_original is not synthesized in synth_only");
+        assert!(should_process_segment(true, false, true), "dirty phrase must be processed in synth_only");
+        assert!(should_process_segment(false, false, false), "full render processes all segments");
+        assert!(should_process_segment(false, true, false));
     }
 
     #[test]
