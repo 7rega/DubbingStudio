@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use dub_core::Project;
 
-use crate::wavio::{self, cosine_similarity, resample_linear};
+use crate::wavio::{self, cosine_similarity};
 
 /// Порог основного тона для разделения полов (Гц).
 pub const GENDER_F0_THRESHOLD_HZ: f32 = 160.0;
@@ -37,7 +37,7 @@ pub struct PackVoiceProfile {
 }
 
 /// Версия схемы `.voices_cache.json`: сброс старых кэшей при изменении полосы расчёта Spectral Tilt.
-const VOICE_CACHE_VER: u32 = 2;
+const VOICE_CACHE_VER: u32 = 3;
 
 /// Кэш базы голосов для исключения повторного анализа на каждом клике.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -71,6 +71,74 @@ impl VoiceCache {
 /// кросс-корреляцией и защитой от октавных ошибок (halving/doubling).
 pub fn estimate_f0_median(samples: &[f32], sr: u32) -> Option<f32> {
     crate::f0::median_f0(samples, sr).map(|f| f as f32)
+}
+
+/// Антиалиасинговый ресемпл в 16к (тот же путь, что voice_qc/кастинг), без линейных искажений ВЧ.
+fn to_16k(samples: &[f32], sr: u32) -> Vec<f32> {
+    if sr == 16_000 {
+        samples.to_vec()
+    } else {
+        wavio::resample_antialiased(samples, sr, 16_000)
+    }
+}
+
+/// Выбрать лучший речевой фрагмент до `max_secs`: энергетический VAD, скользящее окно с максимумом
+/// активных кадров, затем обрезка тишины по краям. Пустой результат = валидной речи нет.
+fn select_speech_window(input: &[f32], sr: u32, max_secs: f32) -> Vec<f32> {
+    if input.is_empty() || sr == 0 || max_secs <= 0.0 {
+        return Vec::new();
+    }
+    let frame = ((sr as f32) * 0.02).round().max(1.0) as usize;
+    let hop = ((sr as f32) * 0.01).round().max(1.0) as usize;
+    if input.len() < frame {
+        return Vec::new();
+    }
+    let n_frames = 1 + (input.len() - frame) / hop;
+    let mut rms = Vec::with_capacity(n_frames);
+    let mut max_rms = 0.0f32;
+    for f in 0..n_frames {
+        let start = f * hop;
+        let win = &input[start..start + frame];
+        let e: f64 = win.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let r = (e / frame as f64).sqrt() as f32;
+        max_rms = max_rms.max(r);
+        rms.push(r);
+    }
+    if max_rms < 0.01 {
+        return Vec::new();
+    }
+    let thr = (max_rms * 0.08).max(0.01);
+    let active: Vec<usize> = rms.iter().map(|&r| if r >= thr { 1 } else { 0 }).collect();
+    let win_frames = (((max_secs * sr as f32) / hop as f32).ceil() as usize).max(1).min(n_frames);
+    let mut cur: usize = active[..win_frames].iter().sum();
+    let mut best_sum = cur;
+    let mut best_start = 0usize;
+    for s in 1..=(n_frames - win_frames) {
+        cur = cur - active[s - 1] + active[s + win_frames - 1];
+        if cur > best_sum {
+            best_sum = cur;
+            best_start = s;
+        }
+    }
+    if best_sum == 0 {
+        return Vec::new();
+    }
+    // Обрезаем тишину внутри выбранного окна.
+    let mut lo = best_start;
+    let mut hi = best_start + win_frames - 1;
+    while lo < hi && active[lo] == 0 {
+        lo += 1;
+    }
+    while hi > lo && active[hi] == 0 {
+        hi -= 1;
+    }
+    let pad = (sr as f32 * 0.04) as usize;
+    let start = (lo * hop).saturating_sub(pad);
+    let end = ((hi * hop + frame).saturating_add(pad)).min(input.len());
+    if end <= start {
+        return Vec::new();
+    }
+    input[start..end].to_vec()
 }
 
 /// Скалярное произведение L2-нормированных векторов (косинусное сходство).
@@ -323,6 +391,10 @@ fn collect_audio_files(dir: &Path, rel_prefix: &str, recursive: bool, out: &mut 
             continue;
         }
         if p.is_dir() {
+            // Служебная cast/ не является паковой библиотекой: не подмешиваем её в режим «Все папки».
+            if rel_prefix.is_empty() && name.eq_ignore_ascii_case("cast") {
+                continue;
+            }
             if recursive {
                 let next_prefix = if rel_prefix.is_empty() {
                     name.to_string()
@@ -368,6 +440,7 @@ pub fn scan_pack_voices(
 
     let mut audio_files = Vec::new();
     collect_audio_files(&target_dir, &rel_base, recursive, &mut audio_files);
+    audio_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     if audio_files.is_empty() {
         return Vec::new();
@@ -400,6 +473,7 @@ pub fn scan_pack_voices(
 
         if let Some(mut cached) = cache.voices.get(&rel_path).cloned() {
             if cached.mtime == mtime
+                && cached.f0 > 0.0
                 && (!cached.embedding.is_empty() || embedder.is_none())
                 && cached.hnr > 0.0
                 && cached.spectral_tilt.is_finite()
@@ -430,17 +504,22 @@ pub fn scan_pack_voices(
             continue;
         };
 
-        let f0 = estimate_f0_median(&samples, sr).unwrap_or(150.0);
+        // Донор: только реальная речь (VAD + лучшее окно), а не тишина/музыка с начала файла.
+        let speech = select_speech_window(&samples, sr, 20.0);
+        if speech.len() < (sr as usize / 5).max(1) {
+            continue; // нет валидной речи — файл не участвует в подборе
+        }
+        let Some(f0) = estimate_f0_median(&speech, sr) else {
+            continue; // нет voiced-кадров
+        };
+        let Some(texture) = crate::acoustic::analyze_voice_texture(&speech, sr) else {
+            continue;
+        };
         let gender = detect_voice_gender(&stem, f0);
-        let texture = crate::acoustic::analyze_voice_texture(&samples, sr).unwrap_or_default();
 
-        // Извлекаем 256-d WeSpeaker эмбеддинг через быстрый in-memory ресемплинг до 16 000 Гц
+        // 256-d WeSpeaker: антиалиасинговый ресемпл, до 10с выбранной речи.
         let embedding = if let Some(ref mut emb) = embedder {
-            let samples_16k = if sr == 16_000 {
-                samples.clone()
-            } else {
-                resample_linear(&samples, sr, 16_000)
-            };
+            let samples_16k = to_16k(&speech, sr);
             let max_len = 16_000 * 10;
             let slice = if samples_16k.len() > max_len {
                 &samples_16k[..max_len]
@@ -476,6 +555,7 @@ pub fn scan_pack_voices(
         cache.save(&cache_file);
     }
 
+    profiles.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     profiles
 }
 
@@ -493,37 +573,43 @@ struct SpeakerCandidate {
 }
 
 impl SpeakerCandidate {
-    /// Приоритет при подборе: главные герои (много реплик + хронометраж) первыми!
+    /// Приоритет при подборе: главные герои (хронометраж речи, затем число реплик) первыми.
     pub fn priority(&self) -> f64 {
-        (self.line_count as f64) * 10.0 + self.total_speech_sec
+        self.total_speech_sec * 10.0 + self.line_count as f64
     }
 }
 
-/// Собрать сэмплы речи конкретного спикера из вокала (приоритетно чистые не-оверлапные сегменты).
-fn collect_speaker_audio(
+/// Собрать отдельные чистые речевые фрагменты спикера. Чистые реплики (без оверлапа) идут первыми
+/// по длительности; если их мало (< 3с) — добираем перекрытые, но не выбрасываем всё из-за одного
+/// короткого чистого сегмента. Внутри каждого окна работает VAD.
+fn collect_speaker_chunks(
     spk_id: &str,
     proj: &Project,
     vocals_samples: &[f32],
     sr: u32,
-) -> (Vec<f32>, usize, f64) {
-    let mut collected = Vec::new();
+) -> (Vec<Vec<f32>>, usize, f64) {
+    let key = crate::voice_assign::speaker_key(Some(spk_id));
     let mut total_sec = 0.0f64;
     let mut line_count = 0usize;
-    let max_sample_len = (sr as f64 * 15.0) as usize; // до 15с сэмплов для замера
+    let max_sample_len = (sr as f64 * 15.0) as usize;
+    let min_clean_len = (sr as f64 * 1.0) as usize;
 
     let mut clean_spans: Vec<(f64, f64)> = Vec::new();
     let mut fallback_spans: Vec<(f64, f64)> = Vec::new();
 
     for s in &proj.segments {
-        let spk = s.speaker.as_deref().unwrap_or("0");
-        if spk == spk_id && s.end > s.start {
+        if s.extra.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let spk = crate::voice_assign::speaker_key(s.speaker.as_deref());
+        if spk == key && s.end > s.start {
             let dur = s.end - s.start;
             total_sec += dur;
             line_count += 1;
 
             let overlapped = proj.segments.iter().any(|o| {
-                let ospk = o.speaker.as_deref().unwrap_or("0");
-                ospk != spk_id && o.start < s.end && o.end > s.start
+                let ospk = crate::voice_assign::speaker_key(o.speaker.as_deref());
+                ospk != key && o.start < s.end && o.end > s.start
             });
             if !overlapped && dur >= 0.5 {
                 clean_spans.push((s.start, s.end));
@@ -533,25 +619,79 @@ fn collect_speaker_audio(
         }
     }
 
-    let chosen = if !clean_spans.is_empty() {
-        clean_spans
-    } else {
-        fallback_spans
-    };
+    clean_spans.sort_by(|a, b| {
+        (b.1 - b.0).partial_cmp(&(a.1 - a.0)).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    fallback_spans.sort_by(|a, b| {
+        (b.1 - b.0).partial_cmp(&(a.1 - a.0)).unwrap_or(std::cmp::Ordering::Equal)
+    });
 
+    let mut chosen: Vec<(f64, f64)> = Vec::new();
+    let mut chosen_len = 0usize;
+    for &(a, b) in &clean_spans {
+        if chosen_len >= max_sample_len {
+            break;
+        }
+        chosen.push((a, b));
+        chosen_len += ((b - a).max(0.0) * sr as f64) as usize;
+    }
+    if chosen_len < min_clean_len {
+        for &(a, b) in &fallback_spans {
+            if chosen_len >= max_sample_len || chosen_len >= min_clean_len {
+                break;
+            }
+            chosen.push((a, b));
+            chosen_len += ((b - a).max(0.0) * sr as f64) as usize;
+        }
+    }
+
+    let mut chunks: Vec<Vec<f32>> = Vec::new();
+    let mut collected_len = 0usize;
     for (start, end) in chosen {
-        if collected.len() >= max_sample_len {
+        if collected_len >= max_sample_len {
             break;
         }
         let start_idx = ((start * sr as f64).round() as usize).min(vocals_samples.len());
         let end_idx = ((end * sr as f64).round() as usize).min(vocals_samples.len());
-        if end_idx > start_idx {
-            let take = (end_idx - start_idx).min(max_sample_len - collected.len());
-            collected.extend_from_slice(&vocals_samples[start_idx..start_idx + take]);
+        if end_idx <= start_idx {
+            continue;
+        }
+        let remain_secs = (max_sample_len - collected_len) as f32 / sr as f32;
+        let vox = select_speech_window(&vocals_samples[start_idx..end_idx], sr, remain_secs);
+        if vox.is_empty() {
+            continue;
+        }
+        let take = vox.len().min(max_sample_len - collected_len);
+        chunks.push(vox[..take].to_vec());
+        collected_len += take;
+    }
+    (chunks, line_count, total_sec)
+}
+
+/// Совместимая обёртка: склеенные сэмплы речи спикера (только для юнит-тестов).
+#[cfg(test)]
+fn collect_speaker_audio(
+    spk_id: &str,
+    proj: &Project,
+    vocals_samples: &[f32],
+    sr: u32,
+) -> (Vec<f32>, usize, f64) {
+    let (chunks, line_count, total_sec) = collect_speaker_chunks(spk_id, proj, vocals_samples, sr);
+    let mut collected = Vec::new();
+    for c in chunks {
+        collected.extend_from_slice(&c);
+    }
+    (collected, line_count, total_sec)
+}
+
+fn l2_normalize(mut v: Vec<f32>) -> Vec<f32> {
+    let n: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if n > 1e-8 {
+        for x in &mut v {
+            *x /= n;
         }
     }
-
-    (collected, line_count, total_sec)
+    v
 }
 
 /// Сбор реплик конкретного спикера из вокала и вычисление его профиля.
@@ -565,22 +705,44 @@ fn extract_speaker_candidate(
     sr: u32,
     embedder: &mut Option<dub_faces::VoiceEmbedder>,
 ) -> SpeakerCandidate {
-    let (collected, line_count, total_sec) = collect_speaker_audio(spk_id, proj, vocals_samples, sr);
+    let (chunks, line_count, total_sec) = collect_speaker_chunks(spk_id, proj, vocals_samples, sr);
+    let mut collected = Vec::new();
+    for c in &chunks {
+        collected.extend_from_slice(c);
+    }
 
+    // Эмбеддинг по каждой реплике отдельно + среднее нормализованных векторов:
+    // устойчивее, чем один эмбеддинг по склейке разнородных фраз.
     let embedding = if let Some(ref mut emb) = embedder {
-        let samples_16k = if sr == 16_000 {
-            collected.clone()
-        } else {
-            resample_linear(&collected, sr, 16_000)
-        };
-        let max_len = 16_000 * 12;
-        let slice = if samples_16k.len() > max_len {
-            &samples_16k[..max_len]
-        } else {
-            &samples_16k
-        };
-        if !slice.is_empty() {
-            emb.embed_samples(slice).unwrap_or_default()
+        let mut sum: Vec<f32> = Vec::new();
+        let mut count = 0usize;
+        let mut budget = 16_000usize * 12;
+        for c in &chunks {
+            if budget == 0 {
+                break;
+            }
+            let s16 = to_16k(c, sr);
+            let take = s16.len().min(budget).min(16_000 * 6);
+            if take < 400 {
+                continue;
+            }
+            if let Ok(v) = emb.embed_samples(&s16[..take]) {
+                if !v.is_empty() {
+                    if sum.is_empty() {
+                        sum = vec![0.0; v.len()];
+                    }
+                    if sum.len() == v.len() {
+                        for (a, b) in sum.iter_mut().zip(v.iter()) {
+                            *a += *b;
+                        }
+                        count += 1;
+                        budget = budget.saturating_sub(take);
+                    }
+                }
+            }
+        }
+        if count > 0 {
+            l2_normalize(sum)
         } else {
             Vec::new()
         }
@@ -685,19 +847,22 @@ pub fn auto_assign_pack_voices_direct(
     models_root: &Path,
     tmp_dir: &Path,
     subfolder: Option<&str>,
+    recompute_all: bool,
 ) -> Result<Vec<String>, String> {
     // 1. Уникальные ID спикеров
-    let sorted_spks: Vec<String> = proj
-        .segments
-        .iter()
-        .map(|s| s.speaker.clone().unwrap_or_else(|| "0".to_string()))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let sorted_spks: Vec<String> = crate::voice_assign::sorted_speakers(proj);
 
     if sorted_spks.is_empty() {
         return Ok(vec!["В проекте нет реплик со спикерами".into()]);
     }
+
+    // Уже назначенные голоса/клоны сохраняем по умолчанию (recompute_all=false).
+    let existing: std::collections::BTreeMap<String, dub_core::VoiceAssignment> =
+        if proj.audio.voice.mode == "voice" {
+            crate::voice_assign::effective_assignments(proj)
+        } else {
+            std::collections::BTreeMap::new()
+        };
 
     // 2. Сканируем пак доноров
     let pack_profiles = scan_pack_voices(voices_dir, subfolder, models_root, tmp_dir);
@@ -732,9 +897,11 @@ pub fn auto_assign_pack_voices_direct(
     let mut candidates: Vec<SpeakerCandidate> = Vec::new();
     for spk_id in &sorted_spks {
         let char_match = casting_opt.as_ref().and_then(|c| {
-            c.characters
-                .iter()
-                .find(|ch| ch.speaker_ids.iter().any(|s| s == spk_id))
+            c.characters.iter().find(|ch| {
+                ch.speaker_ids
+                    .iter()
+                    .any(|s| crate::voice_assign::speaker_key(Some(s.as_str())) == spk_id.as_str())
+            })
         });
 
         let actor_name = char_match
@@ -766,27 +933,44 @@ pub fn auto_assign_pack_voices_direct(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    // 8. Распределение доноров
-    let mut stem_counts: HashMap<String, usize> = HashMap::new();
-    for p in &pack_profiles {
-        *stem_counts.entry(p.name.to_lowercase()).or_insert(0) += 1;
-    }
+    // 8. Распределение доноров. Ключ голоса — ВСЕГДА относительный путь без расширения:
+    // так подпапки не конфликтуют с одноимёнными файлами в корне.
     let assign_voice_key = |p: &PackVoiceProfile| -> String {
-        if stem_counts.get(&p.name.to_lowercase()).copied().unwrap_or(0) > 1 {
-            Path::new(&p.rel_path)
-                .with_extension("")
-                .to_string_lossy()
-                .replace('\\', "/")
-        } else {
-            p.name.clone()
-        }
+        Path::new(&p.rel_path)
+            .with_extension("")
+            .to_string_lossy()
+            .replace('\\', "/")
     };
 
     let mut assigned_voices: HashMap<String, String> = HashMap::new();
     let mut assigned_scores: HashMap<String, f32> = HashMap::new();
+    let mut assigned_reused: HashMap<String, bool> = HashMap::new();
+    let mut assigned_fixed: HashMap<String, bool> = HashMap::new();
     let mut used_voices: BTreeSet<String> = BTreeSet::new();
 
+    // Сначала фиксируем сохраняемые ручные назначения и помечаем их доноров занятыми.
+    if !recompute_all {
+        for spk_id in &sorted_spks {
+            match existing.get(spk_id) {
+                Some(dub_core::VoiceAssignment::Pack { voice }) => {
+                    assigned_voices.insert(spk_id.clone(), voice.clone());
+                    assigned_fixed.insert(spk_id.clone(), true);
+                    if let Some(p) = pack_profiles.iter().find(|p| assign_voice_key(p).as_str() == voice.as_str()) {
+                        used_voices.insert(p.rel_path.clone());
+                    }
+                }
+                Some(dub_core::VoiceAssignment::Clone) => {
+                    assigned_fixed.insert(spk_id.clone(), true);
+                }
+                None => {}
+            }
+        }
+    }
+
     for spk in &candidates {
+        if assigned_fixed.contains_key(&spk.spk_id) {
+            continue; // ручное назначение/клон сохраняем
+        }
         // Фильтр по категории (пол / возраст) с каскадной иерархией приоритетов
         let mut pool: Vec<&PackVoiceProfile> = match spk.gender.as_str() {
             "boy" => {
@@ -863,7 +1047,8 @@ pub fn auto_assign_pack_voices_direct(
                     if !kids.is_empty() {
                         kids
                     } else {
-                        pack_profiles.iter().collect()
+                        // Нет женского/детского голоса — лучше оставить клон, чем назначить мужской.
+                        Vec::new()
                     }
                 }
             }
@@ -873,12 +1058,12 @@ pub fn auto_assign_pack_voices_direct(
                 if !exact.is_empty() {
                     exact
                 } else {
-                    // Если взрослых мужских нет — пробуем мальчиков, затем любые
+                    // Если взрослых мужских нет — пробуем мальчиков; иначе клон (не женский голос).
                     let boys: Vec<_> = pack_profiles.iter().filter(|p| p.gender == "boy").collect();
                     if !boys.is_empty() {
                         boys
                     } else {
-                        pack_profiles.iter().collect()
+                        Vec::new()
                     }
                 }
             }
@@ -892,19 +1077,30 @@ pub fn auto_assign_pack_voices_direct(
             }
         };
 
-        // Если голосов нужной категории в паке вообще нет — берём любые
+        // Нет подходящего донора категории — оставляем спикера на клоне (клон стал полноценным вариантом).
         if pool.is_empty() {
-            pool = pack_profiles.iter().collect();
+            continue;
         }
 
-        // Сортируем кандидатов по итоговому скору, который теперь включает мягкий штраф за использование
+        // Сначала уникальные голоса: если в пуле есть свободные доноры — выбираем только из них.
+        // Повтор допускаем лишь при дефиците голосов этой категории.
+        let unused_pool: Vec<&PackVoiceProfile> =
+            pool.iter().copied().filter(|p| !used_voices.contains(&p.rel_path)).collect();
+        if !unused_pool.is_empty() {
+            pool = unused_pool;
+        }
+
+        // Сортируем кандидатов по скору; tie-break по rel_path — детерминированно.
         pool.sort_by(|a, b| {
             let used_a = used_voices.contains(&a.rel_path);
             let used_b = used_voices.contains(&b.rel_path);
             let score_a = compute_match_score(spk, a, used_a);
             let score_b = compute_match_score(spk, b, used_b);
 
-            score_b.partial_cmp(&score_a).unwrap_or(std::cmp::Ordering::Equal)
+            score_b
+                .partial_cmp(&score_a)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.rel_path.cmp(&b.rel_path))
         });
 
         if let Some(best) = pool.first() {
@@ -912,43 +1108,27 @@ pub fn auto_assign_pack_voices_direct(
             assigned_voices.insert(spk.spk_id.clone(), key);
             let used = used_voices.contains(&best.rel_path);
             assigned_scores.insert(spk.spk_id.clone(), compute_match_score(spk, best, used));
+            assigned_reused.insert(spk.spk_id.clone(), used);
             used_voices.insert(best.rel_path.clone());
         }
     }
 
-    // Если casting.json существовал, синхронизируем dub_voice у персонажей кастинга
-    if let Some(mut casting) = casting_opt {
-        let mut casting_changed = false;
-        for ch in &mut casting.characters {
-            for spk_id in &ch.speaker_ids {
-                if let Some(assigned) = assigned_voices.get(spk_id) {
-                    if ch.dub_voice != *assigned {
-                        ch.dub_voice = assigned.clone();
-                        casting_changed = true;
-                    }
-                }
-            }
-        }
-        if casting_changed {
-            let _ = dub_faces::save_casting(&casting_path, &casting);
-        }
+    // 9. Явная карта speaker_id -> голос/клон + legacy CSV для совместимости.
+    let mut final_map: std::collections::BTreeMap<String, dub_core::VoiceAssignment> =
+        std::collections::BTreeMap::new();
+    for id in &sorted_spks {
+        let a = match assigned_voices.get(id) {
+            Some(v) => dub_core::VoiceAssignment::Pack { voice: v.clone() },
+            None => dub_core::VoiceAssignment::Clone,
+        };
+        final_map.insert(id.clone(), a);
     }
-
-    // 9. Формируем позиционный CSV для proj.audio.voice.name в лексикографическом порядке спикеров
-    let voice_names: Vec<String> = sorted_spks
-        .iter()
-        .map(|id| {
-            assigned_voices
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| pack_profiles[0].name.clone())
-        })
-        .collect();
-
-    let csv = voice_names.join(", ");
     proj.audio.voice.mode = "voice".to_string();
-    proj.audio.voice.name = Some(csv);
+    crate::voice_assign::write_assignments(proj, final_map);
     proj.audio.mix_dirty = true;
+
+    // Синхронизируем dub_voice у персонажей casting.json с новой картой (включая clone).
+    crate::voice_assign::sync_casting(proj, project_dir);
 
     // 10. Очищаем s.voice у обычных реплик, сохраняя точечные оверрайды
     for s in &mut proj.segments {
@@ -961,35 +1141,49 @@ pub fn auto_assign_pack_voices_direct(
         crate::segment_cache::invalidate_audio(s);
     }
 
-    // 11. Формируем человекочитаемый отчёт с именами актёров и статистикой
-    let summary: Vec<String> = candidates
-        .iter()
-        .map(|spk| {
-            let v = assigned_voices
-                .get(&spk.spk_id)
-                .map(|s| s.as_str())
-                .unwrap_or("-");
-            let gender_ru = match spk.gender.as_str() {
-                "boy" => "мальчик",
-                "girl" => "девочка",
-                "child" => "ребёнок",
-                "male" => "муж.",
-                "female" => "жен.",
-                _ => "голос",
-            };
-            let tex_desc = if spk.hnr > 0.0 && spk.hnr < 7.5 {
-                ", хриплый"
-            } else if spk.spectral_tilt > 12.0 {
-                ", глубокий"
-            } else {
-                ""
-            };
-            format!(
-                "{} ({} фраз, {:.1}с, {}, {:.0} Гц{}) -> {}",
-                spk.actor_name, spk.line_count, spk.total_speech_sec, gender_ru, spk.f0, tex_desc, v
-            )
-        })
-        .collect();
+    // 11. Человекочитаемый отчёт: голос, уверенность/повтор, сохранённое ручное назначение.
+    let mut summary: Vec<String> = Vec::new();
+    if embedder.is_none() {
+        summary.push(
+            "WeSpeaker недоступен — подбор идёт по упрощённым признакам (F0/фактура), тембр не учитывается"
+                .into(),
+        );
+    }
+    for spk in &candidates {
+        let v = assigned_voices
+            .get(&spk.spk_id)
+            .map(|s| s.as_str())
+            .unwrap_or("-");
+        let gender_ru = match spk.gender.as_str() {
+            "boy" => "мальчик",
+            "girl" => "девочка",
+            "child" => "ребёнок",
+            "male" => "муж.",
+            "female" => "жен.",
+            _ => "голос",
+        };
+        let tex_desc = if spk.hnr > 0.0 && spk.hnr < 7.5 {
+            ", хриплый"
+        } else if spk.spectral_tilt > 12.0 {
+            ", глубокий"
+        } else {
+            ""
+        };
+        let mut extra = String::new();
+        if assigned_fixed.get(&spk.spk_id).copied().unwrap_or(false) {
+            extra.push_str(", ручное/сохранено");
+        } else if let Some(s) = assigned_scores.get(&spk.spk_id) {
+            extra.push_str(&format!(", скор {s:.2}"));
+            if assigned_reused.get(&spk.spk_id).copied().unwrap_or(false) {
+                extra.push_str(", повтор");
+            }
+        }
+        let voice_shown = if v == "-" { "клон оригинала" } else { v };
+        summary.push(format!(
+            "{} ({} фраз, {:.1}с, {}, {:.0} Гц{}{}) -> {}",
+            spk.actor_name, spk.line_count, spk.total_speech_sec, gender_ru, spk.f0, tex_desc, extra, voice_shown
+        ));
+    }
 
     Ok(summary)
 }

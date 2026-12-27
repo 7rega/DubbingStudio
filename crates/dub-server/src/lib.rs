@@ -50,6 +50,7 @@ mod subimport;
 mod translate;
 mod autocast;
 mod voice_slots;
+mod voice_assign;
 pub mod voice_library;
 pub mod downloads;
 mod wavio;
@@ -423,8 +424,11 @@ impl AppState {
         }
         let text = std::fs::read_to_string(&f)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
-        Project::from_json(&text)
-            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())
+        let mut proj = Project::from_json(&text)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response())?;
+        // Старый CSV -> явная карта по speaker_id (в памяти; на диск ляжет при следующем сохранении).
+        voice_assign::migrate_in_memory(&mut proj);
+        Ok(proj)
     }
 }
 
@@ -1022,8 +1026,13 @@ async fn voice_slots_assign(
 
     let slots = voice_slots::Slots { male, female };
     let dir_job = dir.clone();
+    let voices_dir = st.voices_dir.clone();
     let res = tokio::task::spawn_blocking(move || {
         let assigns = voice_slots::assign(&mut proj, &vocals, &dir_job, &slots);
+        if proj.audio.voice.mode == "voice" {
+            voice_assign::canonicalize_assignments(&mut proj, &voices_dir);
+            voice_assign::sync_casting(&proj, &dir_job);
+        }
         save_project_atomic(&dir_job, &proj)?;
         Ok::<_, String>((assigns, proj))
     })
@@ -1108,6 +1117,10 @@ async fn project_autocast(
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+    let recompute_all = body
+        .get("recompute_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let voices_dir = st.voices_dir.clone();
     let models_root = st.models_root.clone();
@@ -1121,6 +1134,7 @@ async fn project_autocast(
             &models_root,
             &dir_job,
             subfolder.as_deref(),
+            recompute_all,
         )?;
         save_project_atomic(&dir_job, &proj)?;
         Ok::<_, String>((summary, proj))
@@ -1432,38 +1446,47 @@ async fn casting_save(
             list_voice_names(&st.voices_dir).into_iter().collect();
         for c in &casting.characters {
             let v = c.dub_voice.trim();
-            if !v.is_empty() && !v.eq_ignore_ascii_case("clone") && !available.contains(v) {
+            if v.is_empty() || v.eq_ignore_ascii_case("clone") || available.contains(v) {
+                continue;
+            }
+            // Принимаем и относительный ключ вида "PackA/voice", и stem (резолв как в render).
+            if voice_library::canonical_voice_key(&st.voices_dir, v, None).is_none() {
                 return (StatusCode::BAD_REQUEST, format!("голос {v:?} не найден в voices/")).into_response();
             }
         }
     }
 
-    // (1) применить голоса per-speaker: позиционный CSV по лексикографически отсортированным id спикеров
-    // (как читает render.rs / пишет voice_slots). Слияние ПОВЕРХ старого CSV — см. merge_voice_csv:
-    // спикера на 'clone' в кастинге -> "-", спикера НЕ из кастинга -> сохраняем его позицию из #114.
+    // (1) применить голоса per-speaker через явную карту speaker_id -> назначение.
+    // Спикеров, не настроенных в кастинге, не трогаем — их назначения из #114/автоподбора сохраняются.
     let vmap = casting::casting_voice_map(&casting);
-    let mut spk_ids: Vec<String> = proj
-        .segments
-        .iter()
-        .map(|s| s.speaker.clone().unwrap_or_else(|| "0".to_string()))
-        .collect();
-    spk_ids.sort();
-    spk_ids.dedup();
     let any_voice = vmap.values().any(|v| v.is_some());
     // Голоса из кастинга применяем ТОЛЬКО когда юзер реально назначил хоть один (any_voice). Иначе
-    // (все на "clone") НЕ трогаем proj.audio.voice — иначе перезатёрли бы библиотечные голоса из #114
-    // (voice_slots) и пометили бы ВСЕ сегменты dirty на пустой ре-синтез.
+    // (все на "clone") НЕ трогаем proj.audio.voice — иначе перезатёрли бы библиотечные голоса из #114.
     if any_voice {
+        voice_assign::migrate_in_memory(&mut proj);
         let old_name = proj.audio.voice.name.clone();
-        // Новый CSV строим ПОВЕРХ текущего (см. casting::merge_voice_csv): спикеров, НЕ настроенных в
-        // кастинге, НЕ трогаем — сохраняем их позицию из voice_slots (#114). "-" ставим только тем, кого
-        // реально выставили в кастинге на 'clone'. Формат позиционный по отсортированным id (как render.rs).
-        let old_is_voice = proj.audio.voice.mode == "voice";
-        let csv = casting::merge_voice_csv(&spk_ids, &vmap, old_name.as_deref(), old_is_voice);
+        let old_map = proj.audio.voice.by_speaker.clone();
+        let mut map = old_map.clone();
+        let cloud_tts = crate::models::openrouter_stage_on(&st.models_root, "tts");
+        for (spk, voice) in &vmap {
+            let a = match voice {
+                Some(v) => {
+                    let key = if cloud_tts {
+                        v.clone()
+                    } else {
+                        voice_library::canonical_voice_key(&st.voices_dir, v, None)
+                            .unwrap_or_else(|| v.clone())
+                    };
+                    dub_core::VoiceAssignment::Pack { voice: key }
+                }
+                None => dub_core::VoiceAssignment::Clone,
+            };
+            map.insert(voice_assign::speaker_key(Some(spk.as_str())), a);
+        }
         proj.audio.voice.mode = "voice".to_string();
-        proj.audio.voice.name = Some(csv);
+        voice_assign::write_assignments(&mut proj, map);
         // Смена голосов -> ре-синтез: обновляем аудио-ревизию (ротация версий для Undo).
-        if proj.audio.voice.name != old_name {
+        if proj.audio.voice.name != old_name || proj.audio.voice.by_speaker != old_map {
             for seg in &mut proj.segments {
                 segment_cache::invalidate_audio(seg);
             }
@@ -2050,9 +2073,22 @@ async fn patch_project(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    if let Err((code, msg)) = patch::apply(&mut proj, &edit) {
+    let op = edit.get("op").and_then(|v| v.as_str()).unwrap_or("");
+    let cloud_tts = crate::models::openrouter_stage_on(&st.models_root, "tts");
+    let op_res = if op == "voice_assign" {
+        voice_assign::apply_manual_patch(&mut proj, &edit, &st.voices_dir, &dir, !cloud_tts)
+    } else {
+        patch::apply(&mut proj, &edit)
+    };
+    if let Err((code, msg)) = op_res {
         let status = StatusCode::from_u16(code).unwrap_or(StatusCode::BAD_REQUEST);
         return (status, msg).into_response();
+    }
+    if op == "recast" {
+        voice_assign::after_recast(&mut proj, &st.voices_dir, &dir, !cloud_tts);
+    } else if proj.audio.voice.mode == "voice" {
+        // Состав спикеров мог измениться (add/delete/segment speaker) — сразу фиксируем карту и CSV.
+        voice_assign::migrate_in_memory(&mut proj);
     }
     if let Err(e) = save_project_unlocked(&dir, &proj) {
         return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();

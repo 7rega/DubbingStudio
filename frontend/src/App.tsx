@@ -1497,7 +1497,7 @@ function DropZone() {
       // Автоподбор голосов из пака voices/ (#autocast): если включен авторежим на старте
       if (autoCastOn && autoCastAuto && (audio === "dub" || audio === "voiceover")) {
         try {
-          const r = await api.autoCast(project_id, autoCastPack || undefined);
+          const r = await api.autoCast(project_id, autoCastPack || undefined, false);
           if (r.ok && r.summary && r.summary.length) {
             useStore.getState().pushActivity(`Автоподбор: ${r.summary.join(" | ")}`, "done");
           }
@@ -4590,6 +4590,7 @@ function Editor() {
   const [selTitles, setSelTitles] = useState<Set<number>>(new Set()); // multi-select: titles
   const [fonts, setFonts] = useState<Record<string, string>>({});
   const [voiceList, setVoiceList] = useState<string[]>([]);
+  const [voiceDetailed, setVoiceDetailed] = useState<{ name: string; subfolder: string | null; rel_path: string }[]>([]);
   const [voiceSubfolders, setVoiceSubfolders] = useState<string[]>([]);
   const [selectedSubfolder, setSelectedSubfolder] = useState<string>(() => (p.audio as any).auto_cast_pack ?? localStorage.getItem("dub-autocast-pack") ?? "");
   const [castVoices, setCastVoices] = useState<string[]>([]);
@@ -4671,6 +4672,7 @@ function Editor() {
   const [editorTab, setEditorTab] = useState<"subs" | "gen">("subs");
   const [duckOn, setDuckOn] = useState(false);
   const [autoCastBusy, setAutoCastBusy] = useState(false);
+  const [autoCastRecompute, setAutoCastRecompute] = useState(false);
   const autoCastOn = useStore((s) => s.autoCastOn);
   const [activeTtsEngine, setActiveTtsEngine] = useState<string>("higgs");
   const [higgsExecution, setHiggsExecution] = useState<string>("server");
@@ -4707,6 +4709,7 @@ function Editor() {
   useEffect(() => {
     api.voices(selectedSubfolder || undefined).then(async (r) => {
       setVoiceList(r.voices);
+      setVoiceDetailed(r.detailed || []);
       if (r.subfolders) setVoiceSubfolders(r.subfolders);
       if (r.voices.length === 0 && !localStorage.getItem("voicepack-auto")) {
         localStorage.setItem("voicepack-auto", "1");
@@ -4715,6 +4718,7 @@ function Editor() {
           await api.watchJob(job_id, () => {});
           const v = await api.voices(selectedSubfolder || undefined);
           setVoiceList(v.voices);
+          setVoiceDetailed(v.detailed || []);
           if (v.subfolders) setVoiceSubfolders(v.subfolders);
         } catch { /* тихо: пак опционален */ }
       }
@@ -7167,22 +7171,56 @@ function Editor() {
                 )}
                 {p.audio.voice.mode === "voice" && (() => {
                   const spks = [...new Set(p.segments.map((s) => s.speaker ?? "0"))].sort();
-                  const names = (p.audio.voice.name || "").split(",").map((s) => s.trim());
+                  const CLONE_UI = "__clone__";
+                  const keyFromRel = (rel: string) => rel.replace(/\.(wav|mp3|ogg|flac|m4a)$/i, "");
+                  const details = voiceDetailed.length
+                    ? voiceDetailed.map((d) => ({ key: keyFromRel(d.rel_path), label: d.name, sub: d.subfolder }))
+                    : voiceList.map((v) => ({ key: v, label: v, sub: null as string | null }));
+                  const nameCount = new Map<string, number>();
+                  for (const d of details) nameCount.set(d.label, (nameCount.get(d.label) || 0) + 1);
+                  const voiceOptions = details.map((d) => ({
+                    value: d.key,
+                    label: (nameCount.get(d.label) || 0) > 1 && d.sub ? `${d.label} (${d.sub})` : d.label,
+                  }));
+                  const assignments = p.audio.voice.by_speaker || {};
+                  const hasMap = Object.keys(assignments).length > 0;
+                  const legacyNames = (p.audio.voice.name || "").split(",").map((s) => s.trim());
+                  const legacyFirst = legacyNames.find((n) => n && n !== "-") || "";
+                  const currentOf = (spk: string, i: number) => {
+                    const a = assignments[spk];
+                    if (a) return a.kind === "clone" ? CLONE_UI : a.voice;
+                    if (!hasMap) {
+                      const n = legacyNames[i] === "-"
+                        ? "-"
+                        : (legacyNames[i] || legacyFirst);
+                      return !n || n === "-" ? CLONE_UI : n;
+                    }
+                    return CLONE_UI;
+                  };
+                  const options = [
+                    { value: CLONE_UI, label: t("voice.cloneVoice", "Клон голоса (оригинал)"), noPreview: true },
+                    ...voiceOptions,
+                  ];
                   const pick = (cur: string, on: (v: string) => void) => (
                     <div className="flex items-center gap-1.5 min-w-0 flex-1">
                       <Combobox value={cur} onChange={on}
-                        options={voiceList.map((v) => ({ value: v, label: v }))}
+                        options={options}
                         placeholder={voiceList.length ? t("voice.search") : "(пак не найден)"}
-                        noResults={t("voice.noMatch")} allowClear className="flex-1 min-w-0"
-                        onPreview={toggleVoicePreview}
+                        noResults={t("voice.noMatch")} className="flex-1 min-w-0"
+                        onPreview={(v) => { if (v !== CLONE_UI) toggleVoicePreview(v); }}
                         previewingValue={voicePreview}
                       />
-                      <button type="button" disabled={!cur} onClick={() => toggleVoicePreview(cur)} title={t("voice.preview")}
+                      <button type="button" disabled={!cur || cur === CLONE_UI} onClick={() => { if (cur && cur !== CLONE_UI) toggleVoicePreview(cur); }} title={t("voice.preview")}
                         className="shrink-0 w-8 h-8 inline-flex items-center justify-center rounded-lg border border-[var(--color-border)] hover:border-[var(--color-accent)] disabled:opacity-40 disabled:cursor-not-allowed transition-colors">
-                        {voicePreview === cur && cur ? <Pause size={14} className="text-[var(--color-accent)]" /> : <Play size={14} />}
+                        {voicePreview === cur && cur && cur !== CLONE_UI ? <Pause size={14} className="text-[var(--color-accent)]" /> : <Play size={14} />}
                       </button>
                     </div>
                   );
+                  const setVoice = (spk: string, v: string) => branch("voice_assign", {
+                    speaker: spk,
+                    voice: v === CLONE_UI ? null : v,
+                    pack: selectedSubfolder || undefined,
+                  });
                   return (
                     <div className="mt-2 space-y-2 w-full min-w-0">
                       <div className="flex items-center justify-between gap-2">
@@ -7190,39 +7228,47 @@ function Editor() {
                           {t("voice.speakerVoices", "Голоса по спикерам:")}
                         </span>
                         {autoCastOn && (
-                          <button
-                            type="button"
-                            disabled={autoCastBusy}
-                            onClick={async () => {
-                              if (!pid) return;
-                              setAutoCastBusy(true);
-                              try {
-                                const res = await api.autoCast(pid, selectedSubfolder || undefined);
-                                if (res.ok && res.project) {
-                                  setProject(res.project);
-                                  bump();
-                                  const msg = res.summary && res.summary.length
-                                    ? `Автоподбор: ${res.summary.join(" | ")}`
-                                    : "Автоподбор: голоса успешно назначены спикерам!";
-                                  pushActivity(msg, "done");
-                                  playSfx("notify");
+                          <div className="flex items-center gap-1.5">
+                            <label title="Переназначить всех спикеров, включая ручные назначения и клоны" className="inline-flex items-center gap-1 text-[10px] text-[var(--color-muted)] cursor-pointer select-none">
+                              <input type="checkbox" checked={autoCastRecompute} onChange={(e) => setAutoCastRecompute(e.target.checked)}
+                                className="accent-[var(--color-accent)] w-3 h-3" />
+                              {t("voice.autoCastRecompute", "пересобрать")}
+                            </label>
+                            <button
+                              type="button"
+                              disabled={autoCastBusy}
+                              onClick={async () => {
+                                if (!pid) return;
+                                pushHistory(p);
+                                setAutoCastBusy(true);
+                                try {
+                                  const res = await api.autoCast(pid, selectedSubfolder || undefined, autoCastRecompute);
+                                  if (res.ok && res.project) {
+                                    setProject(res.project);
+                                    bump();
+                                    const msg = res.summary && res.summary.length
+                                      ? `Автоподбор: ${res.summary.join(" | ")}`
+                                      : "Автоподбор: голоса успешно назначены спикерам!";
+                                    pushActivity(msg, "done");
+                                    playSfx("notify");
+                                  }
+                                } catch (err) {
+                                  await surfaceErr(err);
+                                } finally {
+                                  setAutoCastBusy(false);
                                 }
-                              } catch (err) {
-                                await surfaceErr(err);
-                              } finally {
-                                setAutoCastBusy(false);
-                              }
-                            }}
-                            title="Автоматически подобрать и распределить голоса из пака voices/ по текущим спикерам и актёрам"
-                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--color-surface-2)] border border-[var(--color-border)] hover:border-[var(--color-accent)] text-[11px] font-medium text-[var(--color-text)] transition-colors shadow-sm disabled:opacity-50"
-                          >
-                            {autoCastBusy ? (
-                              <Loader2 size={12} className="animate-spin text-[var(--color-accent)]" />
-                            ) : (
-                              <Sparkles size={12} className="text-[var(--color-accent)]" />
-                            )}
-                            <span>{t("voice.autoCastBtn", "Автоподбор")}</span>
-                          </button>
+                              }}
+                              title="Автоматически подобрать и распределить голоса из пака voices/ по текущим спикерам и актёрам. Без «пересобрать» ручные назначения и клоны сохраняются."
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--color-surface-2)] border border-[var(--color-border)] hover:border-[var(--color-accent)] text-[11px] font-medium text-[var(--color-text)] transition-colors shadow-sm disabled:opacity-50"
+                            >
+                              {autoCastBusy ? (
+                                <Loader2 size={12} className="animate-spin text-[var(--color-accent)]" />
+                              ) : (
+                                <Sparkles size={12} className="text-[var(--color-accent)]" />
+                              )}
+                              <span>{t("voice.autoCastBtn", "Автоподбор")}</span>
+                            </button>
+                          </div>
                         )}
                       </div>
 
@@ -7252,7 +7298,7 @@ function Editor() {
                       )}
 
                       {spks.length <= 1 ? (
-                        <div className="flex w-full min-w-0">{pick(names[0] || "", (v) => branch("recast", { voice_mode: "voice", voice_name: v }))}</div>
+                        <div className="flex w-full min-w-0">{pick(currentOf(spks[0], 0), (v) => setVoice(spks[0], v))}</div>
                       ) : (
                         <div className="space-y-1.5 w-full min-w-0">
                           {spks.map((spk, i) => (
@@ -7260,14 +7306,14 @@ function Editor() {
                               <span className="mono text-[10px] text-[var(--color-muted)] w-12 shrink-0 truncate" title={`Спикер ${spk}`}>
                                 SPK {spk}
                               </span>
-                              {pick(names[i] || "", (v) => branch("recast", {
-                                voice_mode: "voice",
-                                voice_name: spks.map((_, j) => (j === i ? v : names[j] || "")).join(","),
-                              }))}
+                              {pick(currentOf(spk, i), (v) => setVoice(spk, v))}
                             </div>
                           ))}
                         </div>
                       )}
+                      <div className="text-[10px] text-[var(--color-muted)] leading-snug">
+                        {t("voice.cloneVoiceHint", "Клон голоса собирает референс из реплик этого спикера — так же, как в режиме «Клон оригинала».")}
+                      </div>
                     </div>
                   );
                 })()}
@@ -9031,7 +9077,7 @@ function langOptions(langs: { code: string; name: string }[], uiLang: string, ex
 // Фильтруемый комбобокс: печатаешь кусок имени -> список сужается. Для больших списков (голоса/языки/шрифты).
 function Combobox({ value, options, onChange, placeholder, noResults, allowClear, className, size = "md", onPreview, previewingValue }: {
   value: string;
-  options: { value: string; label: string; search?: string }[];
+  options: { value: string; label: string; search?: string; noPreview?: boolean }[];
   onChange: (v: string) => void;
   placeholder?: string;
   noResults?: string;
@@ -9086,7 +9132,7 @@ function Combobox({ value, options, onChange, placeholder, noResults, allowClear
                 }`}
               >
                 <span className="truncate flex-1" title={o.label}>{o.label}</span>
-                {onPreview && o.value && (
+                {onPreview && o.value && !o.noPreview && (
                   <button
                     type="button"
                     onMouseDown={(e) => {

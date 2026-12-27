@@ -71,6 +71,21 @@ pub fn find_voice_file(voices_dir: &Path, name: &str) -> Option<PathBuf> {
     // Извлекаем только имя файла без подпапок для сравнения по стему
     let base_stem = stem.rsplit('/').next().unwrap_or(stem);
 
+    // 0. Явный относительный путь (ключ вида "PackA/voice") — ВЫШЕ поиска по stem.
+    // Иначе одноимённый файл в корне перебивал бы выбранный голос из подпапки.
+    if clean.contains('/') {
+        let direct = voices_dir.join(&clean);
+        if direct.is_file() && is_audio_path(&direct) {
+            return Some(direct);
+        }
+        for ext in ["wav", "mp3", "ogg", "flac", "m4a"] {
+            let p = voices_dir.join(format!("{stem}.{ext}"));
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
     // 1. Проверка в voices/cast/
     for ext in ["wav", "mp3", "ogg", "flac", "m4a"] {
         let p = voices_dir.join("cast").join(format!("{base_stem}.{ext}"));
@@ -87,22 +102,52 @@ pub fn find_voice_file(voices_dir: &Path, name: &str) -> Option<PathBuf> {
         }
     }
 
-    // 3. Проверка относительного пути (если clean содержал подпапку)
+    // 3. Рекурсивный поиск по всему voices_dir
+    find_file_recursive(voices_dir, base_stem, &["wav", "mp3", "ogg", "flac", "m4a"])
+}
+
+/// Ключ голоса для хранения в проекте: относительный путь внутри voices/ без расширения.
+pub fn voice_key_from_path(voices_dir: &Path, p: &Path) -> String {
+    let rel = p.strip_prefix(voices_dir).unwrap_or(p);
+    let rel = rel.with_extension("");
+    rel.to_string_lossy().replace('\\', "/")
+}
+
+fn is_audio_path(p: &Path) -> bool {
+    let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+    ["wav", "mp3", "ogg", "flac", "m4a"].iter().any(|e| e.eq_ignore_ascii_case(ext))
+}
+
+/// Канонический ключ голоса из пользовательского имени/ключа.
+/// Если задан pack (выбранная подпапка), сначала ищем голос именно в ней.
+pub fn canonical_voice_key(voices_dir: &Path, name: &str, pack: Option<&str>) -> Option<String> {
+    let clean = clean_voice_query(name);
+    if clean.is_empty() {
+        return None;
+    }
+    // Уже относительный путь/ключ с подпапкой.
     if clean.contains('/') {
-        for ext in ["wav", "mp3", "ogg", "flac", "m4a"] {
-            let p = voices_dir.join(format!("{stem}.{ext}"));
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-        let direct = voices_dir.join(&clean);
-        if direct.is_file() {
-            return Some(p_is_audio(&direct));
+        if let Some(p) = find_voice_file(voices_dir, &clean) {
+            return Some(voice_key_from_path(voices_dir, &p));
         }
     }
-
-    // 4. Рекурсивный поиск по всему voices_dir
-    find_file_recursive(voices_dir, base_stem, &["wav", "mp3", "ogg", "flac", "m4a"])
+    // Явно выбранный пак имеет приоритет над корнем.
+    if let Some(pack) = pack.map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("all") && !s.eq_ignore_ascii_case("root")) {
+        let clean_pack = pack.replace('\\', "/");
+        let dir = voices_dir.join(&clean_pack);
+        for ext in ["wav", "mp3", "ogg", "flac", "m4a"] {
+            let p = dir.join(format!("{clean}.{ext}"));
+            if p.is_file() {
+                return Some(voice_key_from_path(voices_dir, &p));
+            }
+        }
+        // имя могло прийти уже с расширением
+        let p = dir.join(&clean);
+        if p.is_file() && is_audio_path(&p) {
+            return Some(voice_key_from_path(voices_dir, &p));
+        }
+    }
+    find_voice_file(voices_dir, &clean).map(|p| voice_key_from_path(voices_dir, &p))
 }
 
 /// Поиск сопутствующего текстового файла (.txt) для голоса
@@ -114,6 +159,14 @@ pub fn find_voice_txt(voices_dir: &Path, name: &str) -> Option<PathBuf> {
 
     let stem = extract_stem(&clean);
     let base_stem = stem.rsplit('/').next().unwrap_or(stem);
+
+    // 0. Явный относительный путь — выше поиска по stem (см. find_voice_file).
+    if clean.contains('/') {
+        let p_rel = voices_dir.join(format!("{stem}.txt"));
+        if p_rel.is_file() {
+            return Some(p_rel);
+        }
+    }
 
     // 1. cast/
     let p_cast = voices_dir.join("cast").join(format!("{base_stem}.txt"));
@@ -127,20 +180,8 @@ pub fn find_voice_txt(voices_dir: &Path, name: &str) -> Option<PathBuf> {
         return Some(p_root);
     }
 
-    // 3. относительный
-    if clean.contains('/') {
-        let p_rel = voices_dir.join(format!("{stem}.txt"));
-        if p_rel.is_file() {
-            return Some(p_rel);
-        }
-    }
-
-    // 4. рекурсивный
+    // 3. рекурсивный
     find_file_recursive(voices_dir, base_stem, &["txt"])
-}
-
-fn p_is_audio(p: &Path) -> PathBuf {
-    p.to_path_buf()
 }
 
 /// Рекурсивный поиск файла по стему и списку допустимых расширений (без учёта регистра)

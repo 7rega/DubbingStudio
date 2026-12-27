@@ -2065,28 +2065,15 @@ fn build_dub(
         }
         map
     } else if dirty_count > 0 && proj.audio.voice.mode == "voice" {
-        let names: Vec<&str> = proj.audio.voice.name.as_deref().unwrap_or("").split(',').map(|s| s.trim()).collect();
-        let first_named = names
-            .iter()
-            .copied()
-            .find(|n| !n.is_empty() && *n != crate::voice_slots::CLONE_SLOT);
+        // Явная карта speaker_id -> Pack{voice} | Clone (старый CSV мигрируется effective_assignments).
+        let assigns = crate::voice_assign::effective_assignments(proj);
+        let sorted = crate::voice_assign::sorted_speakers(proj);
         let mut map = std::collections::BTreeMap::new();
-        if first_named.is_some() {
-            let sorted: Vec<String> = proj
-                .segments
-                .iter()
-                .map(|s| s.speaker.clone().unwrap_or_else(|| "0".to_string()))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            for (i, spk) in sorted.iter().enumerate() {
-                let nm = names.get(i).copied().filter(|s| !s.is_empty()).or(first_named).unwrap_or("");
-                if nm == crate::voice_slots::CLONE_SLOT {
-                    clone_slot_spks.insert(spk.clone()); // спикер на клоне — identity-реф ниже
-                    continue;
-                }
-                let src = crate::voice_library::find_voice_file(&paths.voices_dir, nm);
-                if let Some(src) = src {
+        for (i, spk) in sorted.iter().enumerate() {
+            match assigns.get(spk) {
+                Some(dub_core::VoiceAssignment::Pack { voice }) => {
+                    let src = crate::voice_library::find_voice_file(&paths.voices_dir, voice);
+                    let Some(src) = src else { continue };
                     let out = wd.join(format!("ref_pack_{i}.wav"));
                     let sig = pack_source_sig(&src);
                     // реф КАПИТСЯ до paths.ref_secs (дефолт 12с; на слабой RAM юзер уменьшает в настройках —
@@ -2109,7 +2096,13 @@ fn build_dub(
                         }
                         pack_sigs.insert(spk.clone(), sig);
                         map.insert(spk.clone(), out);
+                    } else {
+                        clone_slot_spks.insert(spk.clone());
                     }
+                }
+                _ => {
+                    // Явный клон (или новый спикер без назначения) — identity-реф из вокала ниже.
+                    clone_slot_spks.insert(spk.clone());
                 }
             }
         }
@@ -2249,12 +2242,18 @@ fn build_dub(
         let key = s.speaker.as_deref().unwrap_or("0");
         let norm_key = crate::ref_builder::normalize_speaker_key(s.speaker.as_deref());
         if use_pack {
-            // клон-слот "-" (#114): спикер вне pack_refs берёт свой identity-реф из вокала (spk_refs).
-            return pack_refs
-                .get(key)
-                .or_else(|| spk_refs.get(&norm_key))
-                .cloned()
-                .unwrap_or_else(|| first_ref.clone());
+            // клон-слот (#114 / явный клон): спикер вне pack_refs берёт свой identity-реф из вокала.
+            if let Some(p) = pack_refs.get(key) {
+                return p.clone();
+            }
+            if let Some(p) = spk_refs.get(&norm_key) {
+                return p.clone();
+            }
+            // Для клона нельзя молча подставлять pack-голос другого спикера: откат на оригинальный вокал.
+            if clone_slot_spks.contains(key) || clone_slot_spks.contains(&norm_key) {
+                return vocals_ref.clone();
+            }
+            return first_ref.clone();
         }
         spk_refs
             .get(&norm_key)
@@ -2290,10 +2289,10 @@ fn build_dub(
         if !emo_enabled || dirty_count == 0 {
             return None;
         }
-        if use_pack {
-            return None; // пак — фикс-голос юзера, эмоцию источника не переносим
-        }
         let key = s.speaker.as_deref().unwrap_or("0");
+        if use_pack && !clone_slot_spks.contains(key) {
+            return None; // пак — фикс-голос юзера, эмоцию источника не переносим; клон-слоты — можно
+        }
         if !seg_is_clean(s, key, &segs) {
             return None; // оверлап чужого спикера -> не чистый эмоц-реф
         }
@@ -2370,19 +2369,10 @@ fn build_dub(
         // спикерам (как локальный пак-путь выше). В облачном режиме имена = ОБЛАЧНЫЕ голоса (casting_apply
         // их не валидирует против локальных voices/). "-"/пусто -> не задан, добьёт автокаст.
         if proj.audio.voice.mode == "voice" {
-            let names: Vec<&str> =
-                proj.audio.voice.name.as_deref().unwrap_or("").split(',').map(|s| s.trim()).collect();
-            let sorted: Vec<String> = proj
-                .segments
-                .iter()
-                .map(|s| s.speaker.clone().unwrap_or_else(|| "0".to_string()))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            for (i, spk) in sorted.iter().enumerate() {
-                if let Some(nm) = names.get(i).copied() {
-                    if !nm.is_empty() && nm != crate::voice_slots::CLONE_SLOT {
-                        m.insert(spk.clone(), nm.to_string());
+            for (spk, a) in crate::voice_assign::effective_assignments(proj) {
+                if let dub_core::VoiceAssignment::Pack { voice } = a {
+                    if !voice.trim().is_empty() {
+                        m.insert(spk, voice);
                     }
                 }
             }

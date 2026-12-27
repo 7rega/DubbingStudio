@@ -184,21 +184,25 @@ pub fn assign(proj: &mut Project, vocals: &Path, wd: &Path, slots: &Slots) -> Ve
     // позиционный CSV voice.name по лексикографически отсортированным id спикеров (render.rs так читает).
     // Спикер без голоса (клон) -> сентинел CLONE_SLOT в его позиции. Оба списка пусты -> mode="clone".
     let any_pack = infos.iter().any(|i| i.voice.is_some());
+    let map: BTreeMap<String, dub_core::VoiceAssignment> = infos
+        .iter()
+        .map(|i| {
+            let a = match &i.voice {
+                Some(v) => dub_core::VoiceAssignment::Pack { voice: v.clone() },
+                None => dub_core::VoiceAssignment::Clone,
+            };
+            (i.speaker.clone(), a)
+        })
+        .collect();
     if !any_pack {
         // никто не на паке -> клонирование всех (как раньше). Не форсим dirty без изменения голоса.
         proj.audio.voice.mode = "clone".to_string();
         proj.audio.voice.name = None;
+        proj.audio.voice.by_speaker = map;
         return infos;
     }
-    // Лексикографический порядок спикеров = порядок позиций CSV в render (BTreeMap уже отсортирован).
-    let assign_by_spk: BTreeMap<String, Option<String>> =
-        infos.iter().map(|i| (i.speaker.clone(), i.voice.clone())).collect();
-    let csv: Vec<String> = assign_by_spk
-        .values()
-        .map(|v| v.clone().unwrap_or_else(|| CLONE_SLOT.to_string()))
-        .collect();
     proj.audio.voice.mode = "voice".to_string();
-    proj.audio.voice.name = Some(csv.join(","));
+    crate::voice_assign::write_assignments(proj, map);
     // Смена голоса -> ре-синтез: обновляем аудио-ревизию всех сегментов (ротация версий для Undo).
     for seg in &mut proj.segments {
         crate::segment_cache::invalidate_audio(seg);

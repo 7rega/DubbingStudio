@@ -11,8 +11,8 @@ pub use glossary::{GlossaryEntry, GlossarySource};
 pub use opts::EngineOpts;
 pub use project::{
     Audio, Bilingual, Brand, BlurBox, CaptionOverride, Captions, Meta, Preset, Project, Render,
-    SecondaryStyle, Segment, SubStyle, Subs, Title, Voice, ORDER_ORIGINAL_TOP, ORDER_TRANSLATION_TOP,
-    SECONDARY_SIZE_PCT,
+    SecondaryStyle, Segment, SubStyle, Subs, Title, Voice, VoiceAssignment, ORDER_ORIGINAL_TOP,
+    ORDER_TRANSLATION_TOP, SECONDARY_SIZE_PCT,
 };
 
 #[cfg(test)]

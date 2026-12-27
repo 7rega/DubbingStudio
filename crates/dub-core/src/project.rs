@@ -28,12 +28,24 @@ pub struct Meta {
     pub extra: Extra,
 }
 
+/// Назначение голоса конкретному спикеру в режиме voice.
+/// Явная карта по speaker_id заменяет хрупкий позиционный CSV как источник истины.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VoiceAssignment {
+    Clone,
+    Pack { voice: String },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Voice {
     #[serde(default = "default_clone")]
     pub mode: String, // clone | autocast | auto | voice
     #[serde(default)]
     pub name: Option<String>,
+    /// Явные назначения по спикеру. Пустая карта у старого проекта = мигрировать из name.
+    #[serde(default)]
+    pub by_speaker: std::collections::BTreeMap<String, VoiceAssignment>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -47,6 +59,7 @@ impl Default for Voice {
         Voice {
             mode: default_clone(),
             name: None,
+            by_speaker: std::collections::BTreeMap::new(),
             extra: Extra::new(),
         }
     }

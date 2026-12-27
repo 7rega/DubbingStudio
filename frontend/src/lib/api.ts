@@ -68,11 +68,12 @@ export type Title = {
   lh?: number | null; solid: boolean; bold: boolean; size_px?: number | null; outline?: string | null;
   outline_w?: number | null; shadow_dir?: number | null; uppercase?: boolean;
 };
+export type VoiceAssignment = { kind: "clone" } | { kind: "pack"; voice: string };
 export type Project = {
   meta: { video: string; duration: number; width: number; height: number; fps: number; src_codec: string; src_lang?: string; detected_src_lang?: string };
   mode: string; tgt_lang: string;
   audio: {
-    keep_music: boolean; voice: { mode: string; name?: string | null }; rewrite?: string | null; gain_db?: number; voice_gain_db?: number; music_gain_db?: number; voiceover_gain_db?: number; voiceover_duck?: string; dub_mix_mode?: string; translate_style?: string; keep_original_track?: boolean; container?: string; mix_dirty?: boolean; voice_prompt?: string;
+    keep_music: boolean; voice: { mode: string; name?: string | null; by_speaker?: Record<string, VoiceAssignment> }; rewrite?: string | null; gain_db?: number; voice_gain_db?: number; music_gain_db?: number; voiceover_gain_db?: number; voiceover_duck?: string; dub_mix_mode?: string; translate_style?: string; keep_original_track?: boolean; container?: string; mix_dirty?: boolean; voice_prompt?: string;
     higgs_temp?: number | null; higgs_seed?: number | null;
     drama_prompt?: string; drama_temp?: number | null; drama_seed?: number | null; drama_audio_only?: boolean;
     gen_preset?: string | null;
@@ -302,8 +303,8 @@ export const api = {
   voiceSlots: (pid: string, slots: { male: string[]; female: string[] }) =>
     postJson<{ ok: boolean; speakers: Record<string, { voice: string | null; gender: string | null; f0: number | null }> }>(`/projects/${pid}/voice-slots`, slots),
   // Автоподбор голосов из пака voices/ по спикерам и актёрам (#autocast)
-  autoCast: (pid: string, subfolder?: string) =>
-    postJson<{ ok: boolean; summary?: string[]; project: Project }>(`/projects/${pid}/autocast`, { subfolder }),
+  autoCast: (pid: string, subfolder?: string, recomputeAll = false) =>
+    postJson<{ ok: boolean; summary?: string[]; project: Project }>(`/projects/${pid}/autocast`, { subfolder, recompute_all: recomputeAll }),
   presets: () => getJson<{ presets: Record<string, Record<string, unknown>>; reveals: string[] }>("/presets"),
   createProject: (file: File, subs?: File | null) => {
     const fd = new FormData(); fd.append("file", file);

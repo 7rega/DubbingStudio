@@ -1063,35 +1063,6 @@ pub fn merge_speech_notes_style(current: &str, notes: &str) -> String {
     }
 }
 
-/// Сентинел клона в позиционном CSV voice.name (#114): "-" => render клонирует голос спикера.
-pub const CLONE_SLOT: &str = crate::voice_slots::CLONE_SLOT;
-
-/// Построить новый позиционный CSV voice.name ПОВЕРХ старого при применении голосов кастинга (не затираем
-/// чужие голоса #114). См. тесты. `old_csv_is_voice` = был ли proj.audio.voice.mode == "voice".
-pub fn merge_voice_csv(
-    sorted_speakers: &[String],
-    vmap: &HashMap<String, Option<String>>,
-    old_name: Option<&str>,
-    old_csv_is_voice: bool,
-) -> String {
-    let old_csv: Vec<&str> = old_name.unwrap_or("").split(',').map(|s| s.trim()).collect();
-    let parts: Vec<String> = sorted_speakers
-        .iter()
-        .enumerate()
-        .map(|(i, s)| match vmap.get(s) {
-            Some(slot) => slot.clone().unwrap_or_else(|| CLONE_SLOT.to_string()),
-            None => {
-                let prev = if old_csv_is_voice { old_csv.get(i).copied() } else { None };
-                match prev {
-                    Some(p) if !p.is_empty() => p.to_string(),
-                    _ => CLONE_SLOT.to_string(),
-                }
-            }
-        })
-        .collect();
-    parts.join(",")
-}
-
 /// Мапа speaker_id -> имя голоса из кастинга (для применения per-speaker голосов). "clone"/пусто -> None.
 pub fn casting_voice_map(casting: &Casting) -> HashMap<String, Option<String>> {
     let mut out = HashMap::new();
@@ -1143,33 +1114,6 @@ mod tests {
         let m = casting_voice_map(&c);
         assert_eq!(m.get("0"), Some(&None));
         assert_eq!(m.get("1"), Some(&Some("Мужской1".to_string())));
-    }
-
-    #[test]
-    fn merge_preserves_speakers_not_in_casting() {
-        let sorted = vec!["0".to_string(), "1".to_string(), "2".to_string()];
-        let mut vmap: HashMap<String, Option<String>> = HashMap::new();
-        vmap.insert("1".into(), Some("W1".into()));
-        let csv = merge_voice_csv(&sorted, &vmap, Some("V0,V1,V2"), true);
-        assert_eq!(csv, "V0,W1,V2");
-    }
-
-    #[test]
-    fn merge_clone_only_for_explicit_clone_in_casting() {
-        let sorted = vec!["0".to_string(), "1".to_string(), "2".to_string()];
-        let mut vmap: HashMap<String, Option<String>> = HashMap::new();
-        vmap.insert("1".into(), None);
-        let csv = merge_voice_csv(&sorted, &vmap, Some("V0,V1"), true);
-        assert_eq!(csv, "V0,-,-");
-    }
-
-    #[test]
-    fn merge_ignores_old_csv_when_not_voice_mode() {
-        let sorted = vec!["0".to_string(), "1".to_string()];
-        let mut vmap: HashMap<String, Option<String>> = HashMap::new();
-        vmap.insert("0".into(), Some("W0".into()));
-        let csv = merge_voice_csv(&sorted, &vmap, Some("junk,junk"), false);
-        assert_eq!(csv, "W0,-");
     }
 
     #[test]

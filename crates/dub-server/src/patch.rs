@@ -429,9 +429,31 @@ fn op_tts_settings(p: &mut Project, edit: &Value) -> PatchResult {
 /// (следующий /render перегенерит дубляж с новым голосом). Порт app.py op=="recast" (раунд 4).
 fn op_recast(p: &mut Project, edit: &Value) -> PatchResult {
     let mode = s(edit, "voice_mode").unwrap_or_else(|| "clone".into());
-    p.audio.voice.mode = mode;
-    p.audio.voice.name = s(edit, "voice_name");
+    let new_name = s(edit, "voice_name");
+    let old_name = p.audio.voice.name.clone();
+    p.audio.voice.mode = mode.clone();
     p.audio.mix_dirty = true;
+
+    // Назначения по спикерам:
+    // 1) явная карта из PATCH — приоритет;
+    // 2) mode=voice и by_speaker уже есть — сохраняем карту (переключение режимов не теряет её);
+    // 3) иначе legacy-сценарий: voice_name задаёт CSV (MCP/старые клиенты/кнопка «голос из спикера»).
+    if let Some(v) = edit.get("by_speaker") {
+        let map = crate::voice_assign::parse_map(v).map_err(|e| (400, e))?;
+        crate::voice_assign::write_assignments(p, map);
+    } else if mode == "voice" {
+        let name_changed = new_name.is_some() && new_name != old_name;
+        if p.audio.voice.by_speaker.is_empty() || name_changed {
+            p.audio.voice.by_speaker.clear();
+            p.audio.voice.name = new_name.clone();
+            crate::voice_assign::migrate_in_memory(p);
+        } else {
+            let map = p.audio.voice.by_speaker.clone();
+            crate::voice_assign::write_assignments(p, map);
+        }
+    } else {
+        p.audio.voice.name = new_name;
+    }
 
     // При смене общего голоса спикера сбрасываем s.voice у обычных фраз,
     // чтобы они брали новый общий голос спикера, но сохраняем доноров (donor:...) и клонов (clone:...)
@@ -444,6 +466,33 @@ fn op_recast(p: &mut Project, edit: &Value) -> PatchResult {
     }
 
     invalidate_all_audio(p);
+    Ok(())
+}
+
+/// Ручное назначение голоса/клона одному спикеру. Канонизация имени и синхронизация кастинга —
+/// в lib::patch_project (нужен voices_dir). Здесь только чистая модель проекта.
+fn op_voice_assign(p: &mut Project, edit: &Value) -> PatchResult {
+    let speaker = s(edit, "speaker").ok_or((400, "missing speaker".into()))?;
+    let raw = s(edit, "voice").unwrap_or_default();
+    let voice = {
+        let t = raw.trim();
+        if t.is_empty() || t == "-" || t.eq_ignore_ascii_case("clone") {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+    let changed = crate::voice_assign::set_assignment(p, &speaker, voice);
+    p.audio.voice.mode = "voice".to_string();
+    p.audio.mix_dirty = true;
+    if changed {
+        let key = crate::voice_assign::speaker_key(Some(speaker.as_str()));
+        for seg in &mut p.segments {
+            if crate::voice_assign::speaker_key(seg.speaker.as_deref()) == key {
+                crate::segment_cache::invalidate_audio(seg);
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1117,6 +1166,7 @@ pub fn apply(p: &mut Project, edit: &Value) -> PatchResult {
         "tts_settings" => op_tts_settings(p, edit),
         "rewrite" => op_rewrite(p, edit),
         "recast" => op_recast(p, edit),
+        "voice_assign" => op_voice_assign(p, edit),
         "regen" => op_regen(p, edit),
         "regen_multi" => op_regen_multi(p, edit),
         "regen_all" => op_regen_all(p, edit),

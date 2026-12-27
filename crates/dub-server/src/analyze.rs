@@ -1123,18 +1123,24 @@ pub fn run(args: &AnalyzeArgs, paths: &AnalyzePaths, progress: &Progress) -> Res
                         "голоса профиля не найдены в voices/ -> клон: {}", missing.join(", ")));
                 }
                 if vmap.values().any(|v| v.is_some()) {
-                    let mut spk_ids: Vec<String> = proj
-                        .segments
-                        .iter()
-                        .map(|s| s.speaker.clone().unwrap_or_else(|| "0".to_string()))
-                        .collect();
-                    spk_ids.sort();
-                    spk_ids.dedup();
-                    let old_name = proj.audio.voice.name.clone();
-                    let old_is_voice = proj.audio.voice.mode == "voice";
-                    let csv = crate::casting::merge_voice_csv(&spk_ids, &vmap, old_name.as_deref(), old_is_voice);
+                    if proj.audio.voice.mode == "voice" {
+                        crate::voice_assign::migrate_in_memory(&mut proj);
+                    } else {
+                        proj.audio.voice.by_speaker.clear();
+                    }
+                    let mut map = proj.audio.voice.by_speaker.clone();
+                    for (spk, v) in &vmap {
+                        let a = match v {
+                            Some(nm) => dub_core::VoiceAssignment::Pack {
+                                voice: crate::voice_library::canonical_voice_key(&voices_dir, nm, None)
+                                    .unwrap_or_else(|| nm.clone()),
+                            },
+                            None => dub_core::VoiceAssignment::Clone,
+                        };
+                        map.insert(crate::voice_assign::speaker_key(Some(spk.as_str())), a);
+                    }
                     proj.audio.voice.mode = "voice".to_string();
-                    proj.audio.voice.name = Some(csv);
+                    crate::voice_assign::write_assignments(&mut proj, map);
                     // Считаем по ОТФИЛЬТРОВАННОМУ vmap (не по casting.characters) — иначе персонажи с
                     // отсутствующим в voices/ голосом (сброшены в клон выше) попадают в счётчик.
                     let n = vmap.values().filter(|v| v.is_some()).count();
