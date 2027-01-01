@@ -9,6 +9,7 @@
 mod acoustic;
 mod analyze;
 mod alignment;
+mod asr_qc;
 mod bench;
 mod casting;
 mod casting_library;

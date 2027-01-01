@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use serde::Deserialize;
 
 use crate::segment::{segment_words, segment_words_with_diarization, Segment, Word, SEG_MAX_DUR};
-use crate::{AsrEngine, AsrError, SpeakerSegment, Turn};
+use crate::{AsrEngine, AsrError, BatchItemMeta, BatchTranscription, SpeakerSegment, Turn};
 
 pub const QWEN_MAX_GAP: f64 = 0.80;
 
@@ -132,6 +132,7 @@ fn is_cjk(c: char) -> bool {
 struct BatchChunkOutput {
     raw_words: Vec<RawQwenWord>,
     text_output: String,
+    language: Option<String>,
 }
 
 fn parse_batch_stdout(stdout: &str) -> HashMap<usize, BatchChunkOutput> {
@@ -139,6 +140,7 @@ fn parse_batch_stdout(stdout: &str) -> HashMap<usize, BatchChunkOutput> {
     let mut cur_idx: Option<usize> = None;
     let mut cur_words: Vec<RawQwenWord> = Vec::new();
     let mut cur_text = String::new();
+    let mut cur_lang: Option<String> = None;
 
     for line in stdout.lines() {
         let line = line.trim();
@@ -147,6 +149,7 @@ fn parse_batch_stdout(stdout: &str) -> HashMap<usize, BatchChunkOutput> {
                 results.insert(idx, BatchChunkOutput {
                     raw_words: std::mem::take(&mut cur_words),
                     text_output: std::mem::take(&mut cur_text),
+                    language: cur_lang.take(),
                 });
             }
             if let Ok(idx) = rest.parse::<usize>() {
@@ -158,15 +161,33 @@ fn parse_batch_stdout(stdout: &str) -> HashMap<usize, BatchChunkOutput> {
             }
         } else if let Some(rest) = line.strip_prefix("text_output=") {
             cur_text = rest.to_string();
+        } else if let Some(rest) = line.strip_prefix("language=") {
+            let trimmed = rest.trim();
+            if !trimmed.is_empty() {
+                cur_lang = Some(trimmed.to_string());
+            }
         }
     }
     if let Some(idx) = cur_idx.take() {
         results.insert(idx, BatchChunkOutput {
             raw_words: cur_words,
             text_output: cur_text,
+            language: cur_lang,
         });
     }
     results
+}
+
+fn is_cjk_language_name(name: &str) -> bool {
+    matches!(name, "Chinese" | "Cantonese" | "Japanese" | "Korean")
+}
+
+fn is_cjk_only_token(word: &str) -> bool {
+    if !word.chars().any(is_cjk) {
+        return false;
+    }
+    let letters: Vec<char> = word.chars().filter(|c| c.is_alphabetic()).collect();
+    !letters.is_empty() && letters.iter().all(|&c| is_cjk(c))
 }
 
 impl Qwen3Asr {
@@ -185,6 +206,55 @@ impl Qwen3Asr {
             backend: backend.into(),
             detected_language: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn run_request_sequence(
+        &self,
+        reqs: &[serde_json::Value],
+        temp_dir: &Path,
+        backend: &str,
+    ) -> Result<HashMap<usize, BatchChunkOutput>, AsrError> {
+        let req_seq_path = temp_dir.join("req_seq.json");
+        let req_seq_bytes = serde_json::to_vec(reqs).map_err(|e| AsrError::Io(e.to_string()))?;
+        std::fs::write(&req_seq_path, req_seq_bytes).map_err(|e| AsrError::Io(e.to_string()))?;
+
+        let mut asr_cmd = Command::new(&self.cli_bin);
+        asr_cmd.arg("--task").arg("asr");
+        asr_cmd.arg("--family").arg("qwen3_asr");
+        asr_cmd.arg("--model").arg(&self.asr_model);
+        asr_cmd.arg("--backend").arg(backend);
+        asr_cmd.arg("--session-option").arg(format!(
+            "qwen3_asr.forced_aligner_path={}",
+            self.aligner_model.display()
+        ));
+        asr_cmd.arg("--request-sequence").arg(&req_seq_path);
+
+        if let Some(parent) = self.cli_bin.parent() {
+            asr_cmd.current_dir(parent);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            asr_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let asr_output = asr_cmd.output().map_err(|e| {
+            AsrError::Transcribe(format!("ошибка запуска audiocpp_cli ASR: {e}"))
+        })?;
+
+        if !asr_output.status.success() {
+            let stderr = String::from_utf8_lossy(&asr_output.stderr);
+            let stdout = String::from_utf8_lossy(&asr_output.stdout);
+            return Err(AsrError::Transcribe(format!(
+                "audiocpp_cli ASR завершился со сбоем (status: {}): {stderr} {stdout}",
+                asr_output.status
+            )));
+        }
+
+        let stdout_str = String::from_utf8_lossy(&asr_output.stdout);
+        Ok(parse_batch_stdout(&stdout_str))
     }
 }
 
@@ -328,50 +398,10 @@ impl AsrEngine for Qwen3Asr {
             return Ok(Vec::new());
         }
 
-        let req_seq_path = temp_dir.join("req_seq.json");
-        let req_seq_bytes = serde_json::to_vec(&reqs).map_err(|e| AsrError::Io(e.to_string()))?;
-        std::fs::write(&req_seq_path, req_seq_bytes).map_err(|e| AsrError::Io(e.to_string()))?;
-
         // 3. Пакетный запуск Qwen3 ASR + Forced Aligner в единой CUDA-сессии
-        let mut asr_cmd = Command::new(&self.cli_bin);
-        asr_cmd.arg("--task").arg("asr");
-        asr_cmd.arg("--family").arg("qwen3_asr");
-        asr_cmd.arg("--model").arg(&self.asr_model);
-        asr_cmd.arg("--backend").arg(backend);
-        asr_cmd.arg("--session-option").arg(format!(
-            "qwen3_asr.forced_aligner_path={}",
-            self.aligner_model.display()
-        ));
-        asr_cmd.arg("--request-sequence").arg(&req_seq_path);
-
-        if let Some(parent) = self.cli_bin.parent() {
-            asr_cmd.current_dir(parent);
-        }
-
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x08000000;
-            asr_cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let asr_output = asr_cmd.output().map_err(|e| {
-            AsrError::Transcribe(format!("ошибка запуска audiocpp_cli ASR: {e}"))
-        })?;
-
-        if !asr_output.status.success() {
-            let stderr = String::from_utf8_lossy(&asr_output.stderr);
-            let stdout = String::from_utf8_lossy(&asr_output.stdout);
-            return Err(AsrError::Transcribe(format!(
-                "audiocpp_cli ASR завершился со сбоем (status: {}): {stderr} {stdout}",
-                asr_output.status
-            )));
-        }
+        let mut results_by_idx = self.run_request_sequence(&reqs, &temp_dir, backend)?;
 
         // 4. Разбор результатов и пересчет локальных сэмплов чанков в глобальное время
-        let stdout_str = String::from_utf8_lossy(&asr_output.stdout);
-        let mut results_by_idx = parse_batch_stdout(&stdout_str);
-
         let mut all_words: Vec<Word> = Vec::new();
 
         for (i, chunk) in chunks.iter().enumerate() {
@@ -410,15 +440,9 @@ impl AsrEngine for Qwen3Asr {
 
                     if !word_text.is_empty() {
                         // Подавление CJK-галлюцинаций (звукоподражания 嗯, 啊 на вздохах/стонах):
-                        // если целевой язык проекта не восточно-азиатский, отбрасываем слова,
-                        // состоящие только из CJK-иероглифов и пунктуации.
-                        let is_cjk_target = target_lang
-                            .as_deref()
-                            .map(|l| matches!(l, "Chinese" | "Cantonese" | "Japanese" | "Korean"))
-                            .unwrap_or(false);
-                        if !is_cjk_target && word_text.chars().any(is_cjk) {
-                            let letters: Vec<char> = word_text.chars().filter(|c| c.is_alphabetic()).collect();
-                            if !letters.is_empty() && letters.iter().all(|&c| is_cjk(c)) {
+                        // только если целевой язык явно задан и не восточно-азиатский.
+                        if let Some(ref tl) = target_lang {
+                            if !is_cjk_language_name(tl) && is_cjk_only_token(word_text) {
                                 continue;
                             }
                         }
@@ -447,6 +471,150 @@ impl AsrEngine for Qwen3Asr {
         }
 
         Ok(all_words)
+    }
+
+    fn transcribe_many(&mut self, files: &[PathBuf], lang: &str) -> BatchTranscription {
+        if files.is_empty() {
+            return BatchTranscription::default();
+        }
+        if !self.cli_bin.is_file() {
+            return BatchTranscription::all_failed(
+                files.len(),
+                format!("audiocpp_cli не найден: {}", self.cli_bin.display()),
+            );
+        }
+        if !self.asr_model.is_file() {
+            return BatchTranscription::all_failed(
+                files.len(),
+                format!("модель Qwen3 ASR не найдена: {}", self.asr_model.display()),
+            );
+        }
+        if !self.aligner_model.is_file() {
+            return BatchTranscription::all_failed(
+                files.len(),
+                format!("модель Qwen3 Forced Aligner не найдена: {}", self.aligner_model.display()),
+            );
+        }
+
+        let temp_dir = std::env::temp_dir()
+            .join("dub_qwen3_asr_batch")
+            .join(format!(
+                "{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            ));
+        if let Err(e) = std::fs::create_dir_all(&temp_dir) {
+            return BatchTranscription::all_failed(files.len(), format!("qwen3 batch temp dir: {e}"));
+        }
+        let _guard = TempDirGuard(&temp_dir);
+
+        let target_lang = normalize_asr_language(lang);
+        let backend = match self.backend.to_lowercase().as_str() {
+            "cpu" => "cpu",
+            _ => "cuda",
+        };
+
+        let mut items: Vec<Option<String>> = vec![None; files.len()];
+        let mut metas: Vec<BatchItemMeta> = vec![BatchItemMeta::default(); files.len()];
+        let mut reqs: Vec<serde_json::Value> = Vec::with_capacity(files.len());
+        let mut req_to_file: Vec<usize> = Vec::with_capacity(files.len());
+        let mut error: Option<String> = None;
+
+        for (i, f) in files.iter().enumerate() {
+            if !f.is_file() {
+                if error.is_none() {
+                    error = Some(format!("WAV-файл не найден: {}", f.display()));
+                }
+                continue;
+            }
+            let samples = match crate::load_wav_16k_mono(f) {
+                Ok((s, _)) => s,
+                Err(e) => {
+                    if error.is_none() {
+                        error = Some(format!("{}: {e}", f.display()));
+                    }
+                    continue;
+                }
+            };
+            if samples.is_empty() {
+                items[i] = Some(String::new());
+                continue;
+            }
+            let item_wav = temp_dir.join(format!("item_{i:04}.wav"));
+            if let Err(e) = write_wav_16k_mono(&item_wav, &samples) {
+                if error.is_none() {
+                    error = Some(format!("{}: {e}", f.display()));
+                }
+                continue;
+            }
+            let mut req = serde_json::json!({
+                "audio": item_wav.to_string_lossy(),
+                "temperature": 0,
+                "options": {
+                    "return_timestamps": true,
+                    "clamp_timestamps_to_audio": true,
+                    "preserve_punctuation": true
+                }
+            });
+            if let Some(ref l) = target_lang {
+                req["language"] = serde_json::Value::String(l.clone());
+            }
+            reqs.push(req);
+            req_to_file.push(i);
+        }
+
+        if !reqs.is_empty() {
+            match self.run_request_sequence(&reqs, &temp_dir, backend) {
+                Ok(mut results_by_idx) => {
+                    for (req_idx, file_idx) in req_to_file.into_iter().enumerate() {
+                        let Some(chunk_res) = results_by_idx.remove(&req_idx) else {
+                            if error.is_none() {
+                                error = Some(format!(
+                                    "qwen3: нет результата для {}",
+                                    files[file_idx].display()
+                                ));
+                            }
+                            continue;
+                        };
+                        let raw_text = chunk_res.text_output.trim();
+                        let text = if let Some(ref tl) = target_lang {
+                            if !is_cjk_language_name(tl) {
+                                raw_text
+                                    .split_whitespace()
+                                    .filter(|w| !is_cjk_only_token(w))
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            } else {
+                                raw_text.to_string()
+                            }
+                        } else {
+                            raw_text.to_string()
+                        };
+                        let detected_lang = chunk_res
+                            .language
+                            .or_else(|| target_lang.clone());
+                        items[file_idx] = Some(text);
+                        metas[file_idx] = BatchItemMeta {
+                            detected_lang,
+                            ..Default::default()
+                        };
+                    }
+                }
+                Err(e) => {
+                    let msg = e.to_string();
+                    eprintln!("[qwen3] transcribe_many: {msg}");
+                    if error.is_none() {
+                        error = Some(msg);
+                    }
+                }
+            }
+        }
+
+        let failed = items.iter().filter(|x| x.is_none()).count();
+        BatchTranscription { items, metas, error, failed }
     }
 
     fn transcribe(&mut self, wav: &Path, lang: &str) -> Result<Vec<Segment>, AsrError> {
@@ -503,6 +671,7 @@ task=asr
 mode=offline
 request_index=0
 request_id=request_0
+language=English
 [TIMING] request.request_0.wall_ms 425.266
 word_timestamps=[{"start_sample":33408,"end_sample":37248,"word":"Yeah","confidence":0}]
 text_output=Yeah.
@@ -514,9 +683,22 @@ text_output=
         let parsed = parse_batch_stdout(stdout);
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[&0].text_output, "Yeah.");
+        assert_eq!(parsed[&0].language.as_deref(), Some("English"));
         assert_eq!(parsed[&0].raw_words.len(), 1);
         assert_eq!(parsed[&0].raw_words[0].word, "Yeah");
         assert_eq!(parsed[&1].text_output, "");
+        assert_eq!(parsed[&1].language, None);
         assert_eq!(parsed[&1].raw_words.len(), 0);
+    }
+
+    #[test]
+    fn test_batch_missing_cli_returns_aligned_all_failed() {
+        let mut asr = Qwen3Asr::new("missing-cli.exe", "m.gguf", "a.gguf", "v.gguf", "cpu");
+        let files = vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")];
+        let res = asr.transcribe_many(&files, "auto");
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.metas.len(), 2);
+        assert_eq!(res.failed, 2);
+        assert!(res.error.is_some());
     }
 }

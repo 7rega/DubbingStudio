@@ -125,22 +125,43 @@ pub(crate) fn checkpoint_segment(dir: &Path, seg_id: &str, ckpt: &str) {
     }
 }
 
-/// Атомарно выставить или сбросить предупреждение `s.extra["qc_asr_warn"]` после проверки ASR QC.
-pub(crate) fn checkpoint_qc_asr_warn(dir: &Path, seg_id: &str, warn: Option<&str>) {
+/// Атомарно выставить или сбросить предупреждение `s.extra["qc_asr_warn"]` и диагностику `s.extra["qc_asr_detail"]`.
+pub(crate) fn checkpoint_qc_asr(
+    dir: &Path,
+    seg_id: &str,
+    warn: Option<&str>,
+    detail: Option<&Value>,
+) {
     let Ok(_guard) = crate::PROJECT_WRITE_LOCK.lock() else { return; };
     let proj_path = dir.join("project.json");
     let Ok(text) = std::fs::read_to_string(&proj_path) else { return; };
     let Ok(mut cur) = dub_core::Project::from_json(&text) else { return; };
     if let Some(s) = cur.segments.iter_mut().find(|s| s.id == seg_id) {
+        let mut changed = false;
         match warn {
             Some(reason) => {
                 s.extra.insert("qc_asr_warn".to_string(), json!(reason));
+                changed = true;
             }
             None => {
-                if s.extra.remove("qc_asr_warn").is_none() {
-                    return;
+                if s.extra.remove("qc_asr_warn").is_some() {
+                    changed = true;
                 }
             }
+        }
+        match detail {
+            Some(val) => {
+                s.extra.insert("qc_asr_detail".to_string(), val.clone());
+                changed = true;
+            }
+            None => {
+                if s.extra.remove("qc_asr_detail").is_some() {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
         }
         let _ = crate::save_project_unlocked(dir, &cur);
     }
@@ -1440,122 +1461,6 @@ pub fn smart_word_bounds(
     Some((ws, trim_end, text))
 }
 
-/// Расстояние Левенштейна по произвольному срезу токенов (слова или символы для CJK).
-fn levenshtein<T: PartialEq>(a: &[T], b: &[T]) -> usize {
-    if a.is_empty() {
-        return b.len();
-    }
-    if b.is_empty() {
-        return a.len();
-    }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut curr: Vec<usize> = vec![0; b.len() + 1];
-    for (i, ai) in a.iter().enumerate() {
-        curr[0] = i + 1;
-        for (j, bj) in b.iter().enumerate() {
-            let cost = usize::from(ai != bj);
-            curr[j + 1] = (prev[j + 1] + 1)
-                .min(curr[j] + 1)
-                .min(prev[j] + cost);
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-    prev[b.len()]
-}
-
-fn is_unspaced_script(lang: &str, text: &str) -> bool {
-    let lc = lang.split(['-', '_']).next().unwrap_or(lang).to_ascii_lowercase();
-    matches!(lc.as_str(), "zh" | "yue" | "ja" | "ko" | "th" | "lo" | "km" | "my")
-        || text.chars().any(|c| matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xAC00..=0xD7AF))
-}
-
-/// Проверка озвученного текста относительно ожидаемого перевода (ASR QC).
-/// Возвращает `None`, если фраза подтверждена, или короткую причину брака:
-/// - `"низкое совпадение"` (WER > 0.65 или CER > 0.60 для CJK);
-/// - `"обрыв конца"` (последнее слово / его префикс отсутствует в хвосте при заметно более коротком ASR);
-/// - `"повтор/вой"` (на коротком междометии услышанное кратно длиннее ожидания).
-fn qc_check_text(expected: &str, heard: &str, tgt_lang: &str) -> Option<&'static str> {
-    let clean_expected = strip_higgs_tags(expected);
-    let norm_words = |s: &str| -> Vec<String> {
-        s.to_lowercase()
-            .replace('ё', "е")
-            .chars()
-            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
-            .collect::<String>()
-            .split_whitespace()
-            .map(|w| w.to_string())
-            .collect()
-    };
-    let a = norm_words(&clean_expected);
-    let b = norm_words(heard);
-    if a.is_empty() && b.is_empty() {
-        return None;
-    }
-    if a.is_empty() {
-        return None;
-    }
-    // Короткое односложное слово/междометие («При...», «Не», «Ну»): префикс 3 буквы + защита от воя.
-    if !is_unspaced_script(tgt_lang, &clean_expected) && a.len() == 1 && a[0].chars().count() <= 6 {
-        if b.is_empty() {
-            return if a[0].chars().count() <= 2 { None } else { Some("низкое совпадение") };
-        }
-        let total_b: usize = b.iter().map(|w| w.chars().count()).sum();
-        if total_b > a[0].chars().count() * 3 + 4 {
-            return Some("повтор/вой");
-        }
-        let ap: String = a[0].chars().take(3).collect();
-        return if b.iter().any(|w| w.starts_with(ap.as_str())) {
-            None
-        } else {
-            Some("низкое совпадение")
-        };
-    }
-    if b.is_empty() {
-        return Some("низкое совпадение");
-    }
-
-    // Для CJK / языков без пробелов используем посимвольный CER (Levenshtein).
-    if is_unspaced_script(tgt_lang, &clean_expected) {
-        let ac: Vec<char> = clean_expected.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-        let bc: Vec<char> = heard.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
-        if ac.is_empty() {
-            return None;
-        }
-        let dist = levenshtein(&ac, &bc);
-        let cer = dist as f64 / ac.len().max(bc.len()).max(1) as f64;
-        if cer > 0.60 {
-            return Some("низкое совпадение");
-        }
-        if ac.len() >= 6 && bc.len() + 2 < ac.len() && ac[ac.len() - 2..] != bc[bc.len().saturating_sub(2)..] {
-            return Some("обрыв конца");
-        }
-        return None;
-    }
-
-    // Word-level WER (Levenshtein по словам) учитывает порядок, пропуски и повторы.
-    let dist = levenshtein(&a, &b);
-    let wer = dist as f64 / a.len().max(b.len()).max(1) as f64;
-    if wer > 0.65 {
-        return Some("низкое совпадение");
-    }
-
-    // Детект обрыва конца фразы: если в ожидании ≥3 слов, а услышано короче и последнее слово (или префикс 3 букв)
-    // не встречается в последних 2 услышанных словах.
-    if a.len() >= 3 && b.len() < a.len() {
-        let last = &a[a.len() - 1];
-        let lp: String = last.chars().take(3).collect();
-        if lp.chars().count() >= 2 {
-            let tail_start = b.len().saturating_sub(2);
-            let tail_match = b[tail_start..].iter().any(|w| w.starts_with(lp.as_str()));
-            if !tail_match {
-                return Some("обрыв конца");
-            }
-        }
-    }
-
-    None
-}
-
 /// Динамический размах фразы (дБ, peak↔trough покадрового RMS 25мс) — скалярный «скор чистоты» для
 /// выбора наименее плохой попытки, когда ВСЕ ретраи с артефактом: речь ~53дБ, гул 3-11дБ (та же
 /// эмпирика, что у гул-ветки synth_defect). Невалидный/короткий клип -> 0.0 (хуже всех).
@@ -2414,10 +2319,23 @@ fn build_dub(
     let retry_budget = ((total / 10.0).ceil() as usize).max(20);
     // Альтернативные рефы спикеров (ступени 4-5 лестницы ретраев) — из того же скоринга/REF-QC,
     // что и main-рефы (alt_refs построены выше в build_speaker_refs).
-    // QC-список синтезированных в этом прогоне фраз: (fi, индекс в placed, raw-wav, tgt-текст, спикер,
-    // target_slot, room_limit, eff_cap, путь fit-файла, ref_wav, ref_text) — после цикла сверяем
-    // транскрипцией и пересинтезируем несовпавшие (с той же целью/границей, без сдвига соседей).
-    let mut qc_list: Vec<(usize, usize, PathBuf, String, String, f64, f64, f64, PathBuf, PathBuf, Option<String>)> = Vec::new();
+    // QC-список синтезированных в этом прогоне фраз — после цикла сверяем автодетектом ASR,
+    // оконным LangID (при наличии VoxLingua107) и каскадом asr_qc относительно s.tgt_text.
+    struct QcItem {
+        fi: usize,
+        pidx: usize,
+        raw: PathBuf,
+        tgt_text: String,
+        src_text: String,
+        speaker: String,
+        target_slot: f64,
+        room_limit: f64,
+        eff_cap: f64,
+        fitp: PathBuf,
+        ref_wav: PathBuf,
+        ref_text: Option<String>,
+    }
+    let mut qc_list: Vec<QcItem> = Vec::new();
     // Телеметрия укладки (#107): сколько сегментов превысили потолок режима.
     let mut fit_total = 0usize;
     let mut fit_over_cap = 0usize;
@@ -3242,19 +3160,20 @@ fn build_dub(
             // Быстрый ресинтез: НЕ подгоняем и НЕ укладываем фразу, не пишем _fit.wav и не считаем
             // длину-телеметрию. В QC (если включён) попадает только сама dirty-фраза.
             if !cloud_tts_on && need_synth && !kept_original && !s.tgt_text.trim().is_empty() {
-                qc_list.push((
+                qc_list.push(QcItem {
                     fi,
-                    usize::MAX, // в synth_only placed не используется
-                    raw.clone(),
-                    s.tgt_text.trim().to_string(),
-                    s.speaker.clone().unwrap_or_else(|| "0".into()),
+                    pidx: usize::MAX, // в synth_only placed не используется
+                    raw: raw.clone(),
+                    tgt_text: s.tgt_text.trim().to_string(),
+                    src_text: s.src_text.trim().to_string(),
+                    speaker: s.speaker.clone().unwrap_or_else(|| "0".into()),
                     target_slot,
                     room_limit,
-                    slot_info.cap,
+                    eff_cap: slot_info.cap,
                     fitp,
-                    ref_wav.clone(),
-                    ref_text.clone(),
-                ));
+                    ref_wav: ref_wav.clone(),
+                    ref_text: ref_text.clone(),
+                });
             }
             continue;
         }
@@ -3320,19 +3239,20 @@ fn build_dub(
         // Higgs-QC (ASR-сверка + пересинтез) — только для локального движка; облачный TTS артефактов-гула
         // не даёт, а его валидация покрытия идёт отдельным гейтом.
         if !cloud_tts_on && need_synth && !kept_original && !s.tgt_text.trim().is_empty() {
-            qc_list.push((
+            qc_list.push(QcItem {
                 fi,
-                placed.len() - 1,
-                raw.clone(),
-                s.tgt_text.trim().to_string(),
-                s.speaker.clone().unwrap_or_else(|| "0".into()),
+                pidx: placed.len() - 1,
+                raw: raw.clone(),
+                tgt_text: s.tgt_text.trim().to_string(),
+                src_text: s.src_text.trim().to_string(),
+                speaker: s.speaker.clone().unwrap_or_else(|| "0".into()),
                 target_slot,
                 room_limit,
                 eff_cap,
                 fitp,
-                ref_wav.clone(),
-                ref_text.clone(),
-            ));
+                ref_wav: ref_wav.clone(),
+                ref_text: ref_text.clone(),
+            });
         }
     }
     // Итоговая доля сегментов выше капа текущего режима (#107).
@@ -3374,7 +3294,24 @@ fn build_dub(
     if run_qc_asr && !qc_list.is_empty() {
         // Один QC-ASR за раз: не даём параллельным/повторным проходам поднять второй ASR-процесс.
         let _asr_process_guard = crate::lock_asr_process();
-        emit(progress, "tts", &format!("QC: сверка {} фраз транскрипцией (WER/CER + проверка обрыва)", qc_list.len()));
+        let src_lang = proj
+            .meta
+            .extra
+            .get("src_lang")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let langid_dll = crate::models::resolve_transcribe_engine_dll(&paths.models_root);
+        let langid_model = crate::models::resolve_langid_model_path(&paths.models_root);
+        let langid_ready = langid_dll
+            .as_deref()
+            .zip(langid_model.as_deref())
+            .filter(|(d, m)| d.is_file() && m.is_file());
+        let langid_note = if langid_ready.is_some() { " + оконный VoxLingua107" } else { "" };
+        emit(
+            progress,
+            "tts",
+            &format!("QC: сверка {} фраз (ASR автодетект{langid_note} + проверка языка и текста)", qc_list.len()),
+        );
         // На CPU можно держать один экземпляр ASR на обе проверки; на GPU перед ASR обязательно
         // выгружаем локальный TTS (Drama/Higgs) из VRAM, иначе CrisperWhisper/Parakeet не стартуют.
         let asr_on_cpu = crate::models::stage_backend(&paths.models_root, "asr_backend") == "cpu";
@@ -3391,9 +3328,9 @@ fn build_dub(
         };
         // `None` означает сбой пакетного ASR/отсутствующий JSON, а `Some("")` — честно
         // распознанную тишину. Первое нельзя считать браком TTS: иначе падение Whisper
-        // пересинтезирует весь ролик до трёх раз. Второе по-прежнему идёт в qc_check_text.
-        let (bad_idx, skipped, first_error) = {
-            let mut bad_idx: Vec<usize> = Vec::new();
+        // пересинтезирует весь ролик до трёх раз. Второе идёт в asr_qc::evaluate.
+        let (bad_items, skipped, first_error) = {
+            let mut bad_items: Vec<(usize, crate::asr_qc::QcCode)> = Vec::new();
             let mut skipped = 0usize;
             let mut first_error: Option<String> = None;
             let mut tmp_gpu_asr = if asr_on_cpu {
@@ -3403,8 +3340,8 @@ fn build_dub(
                 Some(crate::models::build_engine(&paths.asr))
             };
             let qc_asr = cpu_asr_holder.as_mut().or(tmp_gpu_asr.as_mut()).unwrap();
-            let files: Vec<PathBuf> = qc_list.iter().map(|q| q.2.clone()).collect();
-            let batch = qc_asr.transcribe_many(&files, &proj.tgt_lang);
+            let files: Vec<PathBuf> = qc_list.iter().map(|q| q.raw.clone()).collect();
+            let batch = qc_asr.transcribe_many(&files, "auto");
             if let Some(err) = batch.error.clone() {
                 first_error = Some(err);
             }
@@ -3413,14 +3350,41 @@ fn build_dub(
                     skipped += 1;
                     continue;
                 };
-                if let Some(reason) = qc_check_text(&q.3, h, &proj.tgt_lang) {
-                    emit(progress, "tts", &format!("QC: фраза #{} отклонена ({reason})", q.0 + 1));
-                    bad_idx.push(i);
+                let (has_energy, langid_wins) = match langid_ready {
+                    Some((dll, mdl)) => crate::asr_qc::analyze_lang_windows_wav(&q.raw, dll, mdl, &proj.tgt_lang),
+                    None => crate::wavio::read_mono_f32(&q.raw)
+                        .map(|(smp, sr)| (crate::asr_qc::has_speech_energy(&smp, sr), Vec::new()))
+                        .unwrap_or((false, Vec::new())),
+                };
+                let inp = crate::asr_qc::QcInput {
+                    expected: &q.tgt_text,
+                    src_text: &q.src_text,
+                    ref_text: q.ref_text.as_deref(),
+                    heard: h,
+                    tgt_lang: &proj.tgt_lang,
+                    src_lang,
+                    meta: batch.meta(i),
+                    langid_windows: &langid_wins,
+                    has_speech_energy: has_energy,
+                };
+                if let Some(verdict) = crate::asr_qc::evaluate(&inp) {
+                    let lang_tag = verdict
+                        .detail
+                        .detected_lang
+                        .as_deref()
+                        .map(|l| format!(", {l}"))
+                        .unwrap_or_default();
+                    emit(
+                        progress,
+                        "tts",
+                        &format!("QC: фраза #{} отклонена ({}{lang_tag})", q.fi + 1, verdict.reason),
+                    );
+                    bad_items.push((i, verdict.code));
                 } else {
-                    checkpoint_qc_asr_warn(wd, &proj.segments[q.0].id, None);
+                    checkpoint_qc_asr(wd, &proj.segments[q.fi].id, None, None);
                 }
             }
-            (bad_idx, skipped, first_error)
+            (bad_items, skipped, first_error)
         }; // tmp_gpu_asr дропается здесь; перед пересинтезом TTS перезагружаем при необходимости
         if skipped > 0 {
             if let Some(err) = first_error.as_deref() {
@@ -3434,24 +3398,33 @@ fn build_dub(
                 ));
             }
         }
-        if !bad_idx.is_empty() {
-            emit(progress, "tts", &format!("QC: {} фраз не совпали с переводом — пересинтез", bad_idx.len()));
+        if !bad_items.is_empty() {
+            emit(progress, "tts", &format!("QC: {} фраз не прошли проверку — пересинтез", bad_items.len()));
             if !asr_on_cpu && !engine_dead {
                 let (e, s) = load_tts_runtime(paths, dirty_count, cloud_tts_on, progress)?;
                 engine = e;
                 audiocpp_srv = s;
             }
-            for &i in &bad_idx {
+            for &(i, bad_code) in &bad_items {
                 if engine_dead { break; } // движок мёртв — остальные QC не пересинтезируем
-                let (fi, pidx, raw, tgtq, spk, qc_target, qc_room, qc_cap, fitp, seg_rw, seg_rt) = &qc_list[i];
-                let s = &proj.segments[*fi];
+                let q = &qc_list[i];
+                let fi = q.fi;
+                let pidx = q.pidx;
+                let raw = &q.raw;
+                let tgtq = q.tgt_text.as_str();
+                let spk = q.speaker.as_str();
+                let qc_target = q.target_slot;
+                let qc_room = q.room_limit;
+                let qc_cap = q.eff_cap;
+                let fitp = &q.fitp;
+                let s = &proj.segments[fi];
                 let custom_temp: Option<f64> = s.extra.get("temp")
                     .or_else(|| s.extra.get("temperature"))
                     .and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|str_v| str_v.parse::<f64>().ok())))
                     .map(|t| t.clamp(0.05, 2.00));
                 let has_custom_voice = s.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_some();
-                let main_rw = seg_rw.clone();
-                let main_rt = seg_rt.clone();
+                let main_rw = q.ref_wav.clone();
+                let main_rt = q.ref_text.clone();
                 let alt = if has_custom_voice {
                     None
                 } else {
@@ -3459,8 +3432,10 @@ fn build_dub(
                         .get(&crate::ref_builder::normalize_speaker_key(Some(spk)))
                         .cloned()
                 };
+                let is_lang_issue = bad_code.is_language_issue();
                 let tgt_chars = count_speech_chars(tgtq);
-                // до 3 свежих попыток (низкая temperature + для Drama 3 пониженный top_p):
+                // до 3 свежих попыток (низкая temperature + для Drama 3 пониженный top_p; при утечке языка
+                // дополнительно пробуем отключение ref_text):
                 let e_dur = (s.end - s.start).max(0.6);
                 let tok_part_qc = tok_json(e_dur);
                 let base = format!("\"top_k\":50{tok_part_qc},\"ras_win_len\":7,\"return_audio_in_tokens\":true");
@@ -3476,17 +3451,31 @@ fn build_dub(
                     let mut plan: Vec<(&PathBuf, Option<&str>, String)> = Vec::new();
                     if is_drama3 {
                         let d_temp = custom_temp.or(proj.audio.drama_temp).unwrap_or(0.80);
-                        if let Some((ref ap, ref at_)) = alt {
-                            plan.push((ap, at_.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (*fi as u64) * 1000 + 66, 1, &tok_part_qc, true)));
-                            plan.push((ap, at_.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (*fi as u64) * 1000 + 77, 2, &tok_part_qc, true)));
+                        if is_lang_issue {
+                            if let Some((ref ap, ref at_)) = alt {
+                                plan.push((ap, at_.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (fi as u64) * 1000 + 66, 1, &tok_part_qc, true)));
+                                plan.push((ap, None, crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (fi as u64) * 1000 + 77, 2, &tok_part_qc, true)));
+                            }
+                            plan.push((&main_rw, None, crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (fi as u64) * 1000 + 88, 2, &tok_part_qc, true)));
+                        } else {
+                            if let Some((ref ap, ref at_)) = alt {
+                                plan.push((ap, at_.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (fi as u64) * 1000 + 66, 1, &tok_part_qc, true)));
+                                plan.push((ap, at_.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (fi as u64) * 1000 + 77, 2, &tok_part_qc, true)));
+                            }
+                            plan.push((&main_rw, main_rt.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (fi as u64) * 1000 + 88, 2, &tok_part_qc, true)));
                         }
-                        plan.push((&main_rw, main_rt.as_deref(), crate::voice_qc::drama_attempt_opts(d_temp, proj.audio.drama_seed, (*fi as u64) * 1000 + 88, 2, &tok_part_qc, true)));
+                    } else if is_lang_issue {
+                        if let Some((ref ap, ref at_)) = alt {
+                            plan.push((ap, at_.as_deref(), format!("{{\"temperature\":0.30,\"top_p\":0.95,{base}}}")));
+                            plan.push((ap, None, format!("{{\"temperature\":0.20,\"top_p\":0.90,\"ras_win_max_num_repeat\":1,{base},\"seed\":{}}}", (fi as u64) * 1000 + 77)));
+                        }
+                        plan.push((&main_rw, None, format!("{{\"temperature\":0.15,\"top_p\":0.90,{base},\"seed\":{}}}", (fi as u64) * 1000 + 88)));
                     } else {
                         if let Some((ref ap, ref at_)) = alt {
                             plan.push((ap, at_.as_deref(), format!("{{\"temperature\":0.30,\"top_p\":0.95,{base}}}")));
-                            plan.push((ap, at_.as_deref(), format!("{{\"temperature\":0.15,\"top_p\":0.90,\"ras_win_max_num_repeat\":1,{base},\"seed\":{}}}", (*fi as u64) * 1000 + 77)));
+                            plan.push((ap, at_.as_deref(), format!("{{\"temperature\":0.15,\"top_p\":0.90,\"ras_win_max_num_repeat\":1,{base},\"seed\":{}}}", (fi as u64) * 1000 + 77)));
                         }
-                        plan.push((&main_rw, main_rt.as_deref(), format!("{{\"temperature\":0.10,\"top_p\":0.90,{base},\"seed\":{}}}", (*fi as u64) * 1000 + 88)));
+                        plan.push((&main_rw, main_rt.as_deref(), format!("{{\"temperature\":0.10,\"top_p\":0.90,{base},\"seed\":{}}}", (fi as u64) * 1000 + 88)));
                     }
                     plan
                 }
@@ -3525,12 +3514,12 @@ fn build_dub(
                             is_drama3,
                             d_temp,
                             proj.audio.drama_seed,
-                            (*fi as u64) * 1000 + 88,
+                            (fi as u64) * 1000 + 88,
                             k + 1,
                             &tok_part_qc,
                             vc_to,
                             &paths.tts_cache,
-                            *fi,
+                            fi,
                             "QC",
                             progress,
                         ) {
@@ -3553,6 +3542,19 @@ fn build_dub(
                             }
                         }
                     }
+                    // Быстрый CPU LangID-гейт прямо в цикле пересинтеза (без выгрузки TTS из VRAM).
+                    if let Some((dll, mdl)) = langid_ready {
+                        let wins = crate::asr_qc::analyze_lang_windows_pcm(
+                            &smp,
+                            r as u32,
+                            dll,
+                            mdl,
+                            &proj.tgt_lang,
+                        );
+                        if crate::asr_qc::evaluate_lang_windows(&wins, &proj.tgt_lang, src_lang).is_some() {
+                            continue;
+                        }
+                    }
                     let wav = AudiocppEngine::encode_wav(&smp, r, 1);
                     if std::fs::write(raw, &wav).is_ok() {
                         if synth_only {
@@ -3565,16 +3567,16 @@ fn build_dub(
                         // пере-fit в ту же цель/границу с тем же eff_cap, что в основном проходе.
                         if let Ok((nf, nd, emergency_fit)) = fit_to_slot(
                             raw,
-                            *qc_target,
-                            *qc_room,
+                            qc_target,
+                            qc_room,
                             fitp,
-                            *qc_cap,
+                            qc_cap,
                             effective_pause_squeeze,
                             fit_passthrough,
                             timing_mode,
                         ) {
-                            placed[*pidx].1 = nf;
-                            placed[*pidx].2 = nd;
+                            placed[pidx].1 = nf;
+                            placed[pidx].2 = nd;
                             if is_natural && emergency_fit {
                                 let msg = format!(
                                     "экстренное ускорение после QC-пересинтеза ({nd:.2}с) — фраза не влезла в лимит x{qc_cap:.2}; соседние фразы не сдвигаются"
@@ -3593,7 +3595,7 @@ fn build_dub(
                     emit(progress, "tts", &format!("⚠ QC: фраза #{} («{}») не удалось подтвердить — проверь фразу вручную", fi + 1, tgtq.chars().take(40).collect::<String>()));
                 }
             }
-            // финальная сверка пересинтезированных — честный отчёт в журнал + флаг qc_asr_warn в project.json
+            // финальная сверка пересинтезированных — честный отчёт в журнал + qc_asr_warn/qc_asr_detail в project.json
             let mut still = 0usize;
             // Перед повторным GPU-ASR снова выгружаем перезагруженный для пересинтеза TTS.
             if !asr_on_cpu {
@@ -3610,24 +3612,62 @@ fn build_dub(
                     Some(crate::models::build_engine(&paths.asr))
                 };
                 let qc_asr = cpu_asr_holder.as_mut().or(tmp_gpu_asr.as_mut()).unwrap();
-                let files2: Vec<PathBuf> = bad_idx.iter().map(|&i| qc_list[i].2.clone()).collect();
-                let batch2 = qc_asr.transcribe_many(&files2, &proj.tgt_lang);
+                let files2: Vec<PathBuf> = bad_items.iter().map(|&(i, _)| qc_list[i].raw.clone()).collect();
+                let batch2 = qc_asr.transcribe_many(&files2, "auto");
                 if let Some(err) = batch2.error.clone() {
                     final_error = Some(err);
                 }
-                for (j, &i) in bad_idx.iter().enumerate() {
+                for (j, &(i, _)) in bad_items.iter().enumerate() {
                     let Some(h) = batch2.items.get(j).and_then(|x| x.as_deref()) else {
                         skipped_final += 1;
                         continue;
                     };
-                    let fi_seg = qc_list[i].0;
-                    if let Some(reason) = qc_check_text(&qc_list[i].3, h, &proj.tgt_lang) {
-                        // Отключён сброс на оригинальное аудио: помечаем фразу предупреждением для UI.
+                    let q = &qc_list[i];
+                    let fi_seg = q.fi;
+                    let (has_energy, langid_wins) = match langid_ready {
+                        Some((dll, mdl)) => crate::asr_qc::analyze_lang_windows_wav(&q.raw, dll, mdl, &proj.tgt_lang),
+                        None => crate::wavio::read_mono_f32(&q.raw)
+                            .map(|(smp, sr)| (crate::asr_qc::has_speech_energy(&smp, sr), Vec::new()))
+                            .unwrap_or((false, Vec::new())),
+                    };
+                    let inp = crate::asr_qc::QcInput {
+                        expected: &q.tgt_text,
+                        src_text: &q.src_text,
+                        ref_text: q.ref_text.as_deref(),
+                        heard: h,
+                        tgt_lang: &proj.tgt_lang,
+                        src_lang,
+                        meta: batch2.meta(j),
+                        langid_windows: &langid_wins,
+                        has_speech_energy: has_energy,
+                    };
+                    if let Some(verdict) = crate::asr_qc::evaluate(&inp) {
+                        // Отключён сброс на оригинальное аудио: помечаем фразу предупреждением и диагностикой для UI.
                         still += 1;
-                        checkpoint_qc_asr_warn(wd, &proj.segments[fi_seg].id, Some(reason));
-                        emit(progress, "tts", &format!("⚠ QC: фраза #{} ({reason}) — оставлена сгенерированная озвучка и добавлена метка проверки", fi_seg + 1));
+                        let detail_val = verdict.detail.to_json_value();
+                        checkpoint_qc_asr(
+                            wd,
+                            &proj.segments[fi_seg].id,
+                            Some(verdict.reason),
+                            Some(&detail_val),
+                        );
+                        let lang_tag = verdict
+                            .detail
+                            .detected_lang
+                            .as_deref()
+                            .map(|l| format!(", {l}"))
+                            .unwrap_or_default();
+                        emit(
+                            progress,
+                            "tts",
+                            &format!(
+                                "⚠ QC: фраза #{} ({}{lang_tag}) — оставлена сгенерированная озвучка и добавлена метка проверки",
+                                fi_seg + 1,
+                                verdict.reason
+                            ),
+                        );
                     } else {
-                        checkpoint_qc_asr_warn(wd, &proj.segments[fi_seg].id, None);
+                        checkpoint_qc_asr(wd, &proj.segments[fi_seg].id, None, None);
                     }
                 }
                 (skipped_final, final_error)
@@ -3644,14 +3684,14 @@ fn build_dub(
                     ));
                 }
             }
-            let confirmed_fixed = bad_idx.len().saturating_sub(still + skipped_final);
+            let confirmed_fixed = bad_items.len().saturating_sub(still + skipped_final);
             emit(progress, "tts", &format!(
                 "QC итог: исправлено {confirmed_fixed}/{}, осталось помеченных {still}, не проверено {skipped_final}",
-                bad_idx.len()
+                bad_items.len()
             ));
         } else {
             if skipped == 0 {
-                emit(progress, "tts", "QC: все фразы подтверждены транскрипцией ✓");
+                emit(progress, "tts", &format!("QC: все {} проверенных фраз подтверждены транскрипцией ✓", qc_list.len()));
             } else {
                 emit(progress, "tts", &format!(
                     "QC: подтверждено {} фраз, {} пропущено из-за сбоя ASR",
@@ -5077,15 +5117,28 @@ mod tests {
     }
 
     #[test]
-    fn test_qc_check_text_wer_cer_and_truncation() {
-        assert_eq!(qc_check_text("Привет как твои дела", "Привет как твои дела", "ru"), None);
-        assert_eq!(qc_check_text("Привет как твои дела", "Привет как", "ru"), Some("обрыв конца"));
-        assert_eq!(qc_check_text("Привет как твои дела", "Совершенно другой текст тут", "ru"), Some("низкое совпадение"));
-        assert_eq!(qc_check_text("Да", "Да", "ru"), None);
-        assert_eq!(qc_check_text("О", "ООООООООО", "ru"), Some("повтор/вой"));
-        // CJK CER check
-        assert_eq!(qc_check_text("我不知道你在说什么", "我不知道你在说什么", "zh"), None);
-        assert_eq!(qc_check_text("我不知道你在说什么", "今天天气很好啊", "zh"), Some("низкое совпадение"));
+    fn test_qc_check_text_via_asr_qc_core() {
+        let eval = |exp, heard, tgt| {
+            crate::asr_qc::evaluate(&crate::asr_qc::QcInput {
+                expected: exp,
+                src_text: "",
+                ref_text: None,
+                heard,
+                tgt_lang: tgt,
+                src_lang: "",
+                meta: None,
+                langid_windows: &[],
+                has_speech_energy: true,
+            })
+            .map(|v| v.reason)
+        };
+        assert_eq!(eval("Привет как твои дела", "Привет как твои дела", "ru"), None);
+        assert_eq!(eval("Привет как твои дела", "Привет как", "ru"), Some("обрыв конца"));
+        assert_eq!(eval("Привет как твои дела", "Совершенно другой текст тут", "ru"), Some("низкое совпадение"));
+        assert_eq!(eval("Да", "Да", "ru"), None);
+        assert_eq!(eval("О", "ООООООООО", "ru"), Some("лишняя речь/повтор"));
+        assert_eq!(eval("我不知道你在说什么", "我不知道你在说什么", "zh"), None);
+        assert_eq!(eval("我不知道你在说什么", "今天天气很好啊", "zh"), Some("низкое совпадение"));
     }
 
     #[test]

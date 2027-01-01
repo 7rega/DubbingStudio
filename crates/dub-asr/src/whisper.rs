@@ -9,7 +9,7 @@
 //! per-speaker раскладываем слова whole-clip по репликам, затем сегментируем внутри каждой.
 
 use crate::segment::{segment_words, Segment, Word, SEG_MAX_GAP, SEG_MAX_DUR};
-use crate::{load_wav_16k_mono, AsrEngine, AsrError, BatchTranscription, SpeakerSegment, Turn, TARGET_SR};
+use crate::{load_wav_16k_mono, AsrEngine, AsrError, BatchItemMeta, BatchTranscription, SpeakerSegment, Turn, TARGET_SR};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -298,7 +298,7 @@ impl WhisperAsr {
         }
         // Язык: конкретный код -> фиксируем (быстрее и точнее), "auto"/пусто -> авто-детект.
         let l = lang.trim();
-        if !l.is_empty() && l != "auto" {
+        if !l.is_empty() && !l.eq_ignore_ascii_case("auto") {
             cmd.arg("--language").arg(l);
         }
         // Оффлайн: не ходить в сеть за моделью (веса уже на диске).
@@ -417,7 +417,7 @@ impl AsrEngine for WhisperAsr {
             .arg("--print_progress");
 
         let l = lang.trim();
-        if !l.is_empty() && l != "auto" {
+        if !l.is_empty() && !l.eq_ignore_ascii_case("auto") {
             cmd.arg("--language").arg(l);
         }
         let mut has_batched = false;
@@ -480,16 +480,25 @@ impl AsrEngine for WhisperAsr {
             return BatchTranscription::all_failed(files.len(), err);
         }
 
-        let out: Vec<Option<String>> = files
-            .iter()
-            .map(|f| {
-                let stem = f.file_stem().and_then(|s| s.to_str())?;
-                let j = std::fs::read_to_string(out_dir.join(format!("{stem}.json"))).ok()?;
-                let v: serde_json::Value = serde_json::from_str(&j).ok()?;
-                let segs = v.get("segments")?.as_array()?;
-                Some(segs.iter().filter_map(|s| s.get("text").and_then(|t| t.as_str())).collect::<Vec<_>>().join(" ").trim().to_string())
-            })
-            .collect();
+        let mut out: Vec<Option<String>> = Vec::with_capacity(files.len());
+        let mut metas: Vec<BatchItemMeta> = Vec::with_capacity(files.len());
+        for f in files {
+            let parsed = f
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|stem| std::fs::read_to_string(out_dir.join(format!("{stem}.json"))).ok())
+                .and_then(|j| parse_whisper_batch_json(&j));
+            match parsed {
+                Some((text, meta)) => {
+                    out.push(Some(text));
+                    metas.push(meta);
+                }
+                None => {
+                    out.push(None);
+                    metas.push(BatchItemMeta::default());
+                }
+            }
+        }
         let _ = std::fs::remove_dir_all(&out_dir);
         let failed = out.iter().filter(|x| x.is_none()).count();
         let error = if failed > 0 {
@@ -505,7 +514,7 @@ impl AsrEngine for WhisperAsr {
         } else {
             None
         };
-        BatchTranscription { items: out, error, failed }
+        BatchTranscription { items: out, metas, error, failed }
     }
 
     /// Per-speaker: whole-clip ОДИН прогон (сабпроцесс дорогой на старт), затем слова раскладываем по
@@ -556,6 +565,57 @@ impl AsrEngine for WhisperAsr {
         out.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap_or(std::cmp::Ordering::Equal));
         Ok(out)
     }
+}
+
+/// Распарсить JSON faster-whisper для пакетного QC: текст + язык, вероятность и метрики сегментов.
+fn parse_whisper_batch_json(txt: &str) -> Option<(String, BatchItemMeta)> {
+    let v: serde_json::Value = serde_json::from_str(txt).ok()?;
+    let segs = v.get("segments")?.as_array()?;
+    let text = segs
+        .iter()
+        .filter_map(|s| s.get("text").and_then(|t| t.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim()
+        .to_string();
+
+    let detected_lang = v
+        .get("language")
+        .and_then(|l| l.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let lang_prob = v
+        .get("language_probability")
+        .and_then(|p| p.as_f64())
+        .map(|p| p as f32);
+
+    let (mut lp_sum, mut lp_n) = (0.0f64, 0usize);
+    let (mut nsp_sum, mut nsp_n) = (0.0f64, 0usize);
+    let mut comp_max: Option<f32> = None;
+
+    for seg in segs {
+        if let Some(lp) = seg.get("avg_logprob").and_then(|x| x.as_f64()) {
+            lp_sum += lp;
+            lp_n += 1;
+        }
+        if let Some(nsp) = seg.get("no_speech_prob").and_then(|x| x.as_f64()) {
+            nsp_sum += nsp;
+            nsp_n += 1;
+        }
+        if let Some(cr) = seg.get("compression_ratio").and_then(|x| x.as_f64()) {
+            let cr_f = cr as f32;
+            comp_max = Some(comp_max.map_or(cr_f, |prev| prev.max(cr_f)));
+        }
+    }
+
+    let meta = BatchItemMeta {
+        detected_lang,
+        lang_prob,
+        avg_logprob: if lp_n > 0 { Some((lp_sum / lp_n as f64) as f32) } else { None },
+        no_speech_prob: if nsp_n > 0 { Some((nsp_sum / nsp_n as f64) as f32) } else { None },
+        compression_ratio: comp_max,
+    };
+    Some((text, meta))
 }
 
 /// Распарсить JSON faster-whisper (openai-формат) в словный поток. Берём words каждого сегмента
@@ -638,5 +698,30 @@ mod tests {
     fn empty_on_garbage() {
         assert!(parse_whisper_json("not json").is_empty());
         assert!(parse_whisper_json("{}").is_empty());
+        assert!(parse_whisper_batch_json("not json").is_none());
+        assert!(parse_whisper_batch_json("{}").is_none());
+    }
+
+    #[test]
+    fn parses_batch_json_with_language_and_metrics() {
+        let j = r#"{"language":"EN","language_probability":0.97,"segments":[
+            {"text":" Hello","avg_logprob":-0.2,"no_speech_prob":0.1,"compression_ratio":1.2},
+            {"text":" world.","avg_logprob":-0.6,"no_speech_prob":0.3,"compression_ratio":1.8}
+        ]}"#;
+        let (text, meta) = parse_whisper_batch_json(j).expect("valid batch json");
+        assert_eq!(text, "Hello  world.");
+        assert_eq!(meta.detected_lang.as_deref(), Some("en"));
+        assert!((meta.lang_prob.unwrap() - 0.97).abs() < 1e-4);
+        assert!((meta.avg_logprob.unwrap() - (-0.4)).abs() < 1e-4);
+        assert!((meta.no_speech_prob.unwrap() - 0.2).abs() < 1e-4);
+        assert!((meta.compression_ratio.unwrap() - 1.8).abs() < 1e-4);
+    }
+
+    #[test]
+    fn parses_batch_json_without_optional_meta() {
+        let j = r#"{"segments":[{"text":" Привет"}]}"#;
+        let (text, meta) = parse_whisper_batch_json(j).expect("valid minimal batch json");
+        assert_eq!(text, "Привет");
+        assert_eq!(meta, BatchItemMeta::default());
     }
 }

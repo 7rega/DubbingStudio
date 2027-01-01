@@ -181,11 +181,22 @@ pub struct SpeakerSegment {
     pub speaker: i32,
 }
 
-/// Результат пакетной транскрипции (QC/референсы): по элементу на файл + диагностика сбоев.
+/// Метаданные распознавания отдельного файла в пакетной транскрипции (язык и уверенность).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BatchItemMeta {
+    pub detected_lang: Option<String>,
+    pub lang_prob: Option<f32>,
+    pub avg_logprob: Option<f32>,
+    pub no_speech_prob: Option<f32>,
+    pub compression_ratio: Option<f32>,
+}
+
+/// Результат пакетной транскрипции (QC/референсы): по элементу на файл + метаданные + диагностика сбоев.
 /// `error` — первая/основная причина (чтобы вызывающий мог показать её в журнале, а не гадать по None).
 #[derive(Debug, Clone, Default)]
 pub struct BatchTranscription {
     pub items: Vec<Option<String>>,
+    pub metas: Vec<BatchItemMeta>,
     pub error: Option<String>,
     pub failed: usize,
 }
@@ -195,9 +206,15 @@ impl BatchTranscription {
     pub fn all_failed(count: usize, error: impl Into<String>) -> Self {
         Self {
             items: vec![None; count],
+            metas: vec![BatchItemMeta::default(); count],
             error: Some(error.into()),
             failed: count,
         }
+    }
+
+    /// Метаданные элемента по индексу (если заполнены движком).
+    pub fn meta(&self, idx: usize) -> Option<&BatchItemMeta> {
+        self.metas.get(idx)
     }
 }
 
@@ -226,13 +243,20 @@ pub trait AsrEngine {
     /// Используется QC-верификацией синтеза в рендере и сборкой референсов.
     fn transcribe_many(&mut self, files: &[std::path::PathBuf], lang: &str) -> BatchTranscription {
         let mut items = Vec::with_capacity(files.len());
+        let mut metas = Vec::with_capacity(files.len());
         let mut error: Option<String> = None;
         let mut failed = 0usize;
         for f in files {
             match self.transcribe(f, lang) {
-                Ok(segs) => items.push(Some(
-                    segs.into_iter().map(|s| s.text).collect::<Vec<_>>().join(" "),
-                )),
+                Ok(segs) => {
+                    items.push(Some(
+                        segs.into_iter().map(|s| s.text).collect::<Vec<_>>().join(" "),
+                    ));
+                    metas.push(BatchItemMeta {
+                        detected_lang: self.detected_language(),
+                        ..Default::default()
+                    });
+                }
                 Err(e) => {
                     failed += 1;
                     if error.is_none() {
@@ -240,6 +264,7 @@ pub trait AsrEngine {
                         error = Some(format!("{}: {e}", f.display()));
                     }
                     items.push(None);
+                    metas.push(BatchItemMeta::default());
                 }
             }
         }
@@ -250,7 +275,7 @@ pub trait AsrEngine {
                 error.as_deref().unwrap_or("-")
             );
         }
-        BatchTranscription { items, error, failed }
+        BatchTranscription { items, metas, error, failed }
     }
 }
 
@@ -1137,10 +1162,21 @@ mod dedup_tests {
         let mut asr = FailingAsr;
         let res = asr.transcribe_many(&files, "ru");
         assert_eq!(res.items.len(), 2);
+        assert_eq!(res.metas.len(), 2);
         assert!(res.items.iter().all(|x| x.is_none()));
         assert_eq!(res.failed, 2);
         let err = res.error.expect("first error must be reported");
         assert!(err.contains("a.wav"), "error should name first file: {err}");
         assert!(err.contains("boom"), "error should keep cause: {err}");
+    }
+
+    #[test]
+    fn batch_all_failed_keeps_metas_aligned() {
+        let res = BatchTranscription::all_failed(3, "err");
+        assert_eq!(res.items.len(), 3);
+        assert_eq!(res.metas.len(), 3);
+        assert_eq!(res.failed, 3);
+        assert_eq!(res.meta(2), Some(&BatchItemMeta::default()));
+        assert_eq!(res.meta(3), None);
     }
 }

@@ -139,8 +139,11 @@ export default function QualitySection() {
           <SettingSwitch
             icon={Captions}
             label={t("qc.asrTitle", "Проверка текста через ASR (QC)")}
-            hint={t("qc.asrDesc", "авто-сверка озвучки через ASR (отключение ускоряет синтез)")}
-            tip="Авто-проверка услышанного текста через Whisper ASR для отсечения тишины и дефектов"
+            hint={t("qc.asrDesc", "авто-сверка озвучки через ASR и проверку языка (отключение ускоряет синтез)")}
+            tip={t(
+              "qc.asrTip",
+              "Авто-проверка озвучки относительно текста для озвучки: автодетект языка (ASR + оконный VoxLingua107), чужие слова, утечки оригинала/референса и совпадение текста"
+            )}
             on={qcAsr}
             busy={busyKey === "qc_asr"}
             onToggle={() => toggle("qc_asr", qcAsr, setQcAsr)}

@@ -141,6 +141,84 @@ interface SubtitleCardProps {
   onSpeakerChange: (segId: string, val: string) => void;
 }
 
+interface QcAsrBadWindow {
+  start?: number;
+  end?: number;
+  lang?: string;
+  prob?: number;
+}
+
+interface QcAsrDetail {
+  code?: string;
+  reason?: string;
+  heard?: string;
+  detected_lang?: string;
+  lang_prob?: number;
+  wer?: number;
+  omission_rate?: number;
+  extra_rate?: number;
+  foreign_words?: string[];
+  bad_window?: QcAsrBadWindow;
+}
+
+function formatQcAsrTooltip(baseTip: string, rawDetail: unknown): string {
+  if (!rawDetail || typeof rawDetail !== "object") return baseTip;
+  const d = rawDetail as QcAsrDetail;
+  const lines = [baseTip];
+
+  if (typeof d.detected_lang === "string" && d.detected_lang.trim()) {
+    const probTxt =
+      typeof d.lang_prob === "number" && Number.isFinite(d.lang_prob)
+        ? ` (${Math.round(d.lang_prob * 100)}%)`
+        : "";
+    lines.push(`Язык: ${d.detected_lang.trim()}${probTxt}`);
+  }
+
+  if (d.bad_window && typeof d.bad_window === "object") {
+    const bw = d.bad_window;
+    if (
+      typeof bw.start === "number" && Number.isFinite(bw.start) &&
+      typeof bw.end === "number" && Number.isFinite(bw.end)
+    ) {
+      const wLang = typeof bw.lang === "string" && bw.lang.trim() ? bw.lang.trim() : "?";
+      const wProb =
+        typeof bw.prob === "number" && Number.isFinite(bw.prob)
+          ? `, ${Math.round(bw.prob * 100)}%`
+          : "";
+      lines.push(`Окно: ${bw.start.toFixed(1)}–${bw.end.toFixed(1)} с (${wLang}${wProb})`);
+    }
+  }
+
+  if (Array.isArray(d.foreign_words)) {
+    const words = d.foreign_words.filter((w): w is string => typeof w === "string" && w.trim().length > 0);
+    if (words.length > 0) {
+      lines.push(`Слова: ${words.slice(0, 8).join(", ")}${words.length > 8 ? "…" : ""}`);
+    }
+  }
+
+  const metrics: string[] = [];
+  if (typeof d.wer === "number" && Number.isFinite(d.wer)) {
+    metrics.push(`WER: ${Math.round(d.wer * 100)}%`);
+  }
+  if (typeof d.omission_rate === "number" && Number.isFinite(d.omission_rate) && d.omission_rate > 0) {
+    metrics.push(`пропуск: ${Math.round(d.omission_rate * 100)}%`);
+  }
+  if (typeof d.extra_rate === "number" && Number.isFinite(d.extra_rate) && d.extra_rate > 0) {
+    metrics.push(`лишнее: ${Math.round(d.extra_rate * 100)}%`);
+  }
+  if (metrics.length > 0) {
+    lines.push(metrics.join(" · "));
+  }
+
+  if (typeof d.heard === "string" && d.heard.trim()) {
+    const cleanHeard = d.heard.trim();
+    const shortHeard = cleanHeard.length > 160 ? `${cleanHeard.slice(0, 160)}…` : cleanHeard;
+    lines.push(`ASR услышал: «${shortHeard}»`);
+  }
+
+  return lines.join("\n");
+}
+
 const SubtitleCard = memo(function SubtitleCard({
   seg,
   idx,
@@ -234,6 +312,15 @@ const SubtitleCard = memo(function SubtitleCard({
   };
 
   const qcAsrWarn = typeof seg.extra?.qc_asr_warn === "string" && seg.extra.qc_asr_warn.trim() ? seg.extra.qc_asr_warn.trim() : null;
+  const qcAsrTooltip = qcAsrWarn
+    ? formatQcAsrTooltip(
+        t("qc.asrWarnTip", {
+          reason: qcAsrWarn,
+          defaultValue: `ASR QC не подтвердил озвучку (${qcAsrWarn}) — проверьте фразу`,
+        }),
+        seg.extra?.qc_asr_detail,
+      )
+    : undefined;
   return (
     <div
       data-seg-id={seg.id}
@@ -262,10 +349,7 @@ const SubtitleCard = memo(function SubtitleCard({
           {qcAsrWarn && (
             <span
               className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded text-[9px] font-semibold bg-amber-500/20 text-amber-300 border border-amber-400/50 shrink-0"
-              title={t("qc.asrWarnTip", {
-                reason: qcAsrWarn,
-                defaultValue: `ASR QC не подтвердил озвучку (${qcAsrWarn}) — проверьте фразу`,
-              })}
+              title={qcAsrTooltip}
             >
               <AlertTriangle size={10} className="shrink-0" />
               <span>ASR</span>
@@ -619,7 +703,7 @@ const SubtitleTableRow = memo(function SubtitleTableRow({
       {typeof seg.extra?.qc_asr_warn === "string" && seg.extra.qc_asr_warn.trim() && (
         <span
           className="inline-flex items-center shrink-0 text-amber-300"
-          title={`ASR QC: ${seg.extra.qc_asr_warn.trim()}`}
+          title={formatQcAsrTooltip(`ASR QC: ${seg.extra.qc_asr_warn.trim()}`, seg.extra?.qc_asr_detail)}
         >
           <AlertTriangle size={11} strokeWidth={2.2} />
         </span>

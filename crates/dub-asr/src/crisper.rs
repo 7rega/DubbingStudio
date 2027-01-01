@@ -17,7 +17,7 @@ use crate::segment::{
     segment_words_with_padding, Segment, SegmentPadding, Word, SEG_MAX_DUR, SEG_MAX_GAP,
 };
 use crate::whisper_lang::whisper_code;
-use crate::{AsrEngine, AsrError, BatchTranscription, SpeakerSegment, Turn};
+use crate::{AsrEngine, AsrError, BatchItemMeta, BatchTranscription, SpeakerSegment, Turn};
 
 /// Абсолютный путь для передачи сайдкар-серверу: сервер запущен с current_dir = папка бинарника,
 /// поэтому относительный путь к WAV он найдёт не там, где вызывающий.
@@ -421,19 +421,26 @@ impl AsrEngine for CrisperWhisperAsr {
         }
     }
 
-    /// Пакет для QC/референсов: один резолв языка, один старт сервера, fallback CUDA→CPU и
-    /// нормализация отдельных проблемных WAV вместо 48 повторных запусков сервера.
+    /// Пакет для QC/референсов: один старт сервера, fallback CUDA→CPU и нормализация отдельных
+    /// проблемных WAV. В режиме `"auto"` язык определяется отдельно для каждого файла через VoxLingua107,
+    /// чтобы не навязывать язык первого клипа всей пачке.
     fn transcribe_many(&mut self, files: &[PathBuf], lang: &str) -> BatchTranscription {
         if files.is_empty() {
             return BatchTranscription::default();
         }
-        let first_file = files.iter().find(|p| p.is_file()).unwrap_or(&files[0]);
-        let resolved_lang = match self.resolve_language(first_file, lang) {
-            Ok(l) => l,
-            Err(e) => {
-                let msg = format!("CrisperWhisper: {e}");
-                eprintln!("[crisper] transcribe_many: {msg}");
-                return BatchTranscription::all_failed(files.len(), msg);
+        let per_file_lang = lang.trim().is_empty() || lang.trim().eq_ignore_ascii_case("auto");
+        let langid_available = self.tcpp_dll.is_file() && self.langid_model.is_file();
+        let fixed_lang = if per_file_lang {
+            None
+        } else {
+            let first_file = files.iter().find(|p| p.is_file()).unwrap_or(&files[0]);
+            match self.resolve_language(first_file, lang) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    let msg = format!("CrisperWhisper: {e}");
+                    eprintln!("[crisper] transcribe_many: {msg}");
+                    return BatchTranscription::all_failed(files.len(), msg);
+                }
             }
         };
         let mut client = match self.ensure_server() {
@@ -446,12 +453,31 @@ impl AsrEngine for CrisperWhisperAsr {
         };
 
         let mut items: Vec<Option<String>> = Vec::with_capacity(files.len());
+        let mut metas: Vec<BatchItemMeta> = Vec::with_capacity(files.len());
         let mut error: Option<String> = None;
         let mut failed = 0usize;
         let mut success_count = 0usize;
         let mut i = 0usize;
         while i < files.len() {
             let f = &files[i];
+            let resolved_lang = match fixed_lang {
+                Some(ref l) => l.clone(),
+                None => match self.resolve_language(f, "auto") {
+                    Ok(l) => l,
+                    Err(e) => {
+                        failed += 1;
+                        let msg = format!("{}: {e}", f.display());
+                        eprintln!("[crisper] transcribe_many: {msg}");
+                        if error.is_none() {
+                            error = Some(msg);
+                        }
+                        items.push(None);
+                        metas.push(BatchItemMeta::default());
+                        i += 1;
+                        continue;
+                    }
+                },
+            };
             let mut res = self.request_words(&client, f, &resolved_lang);
             if res.is_err() {
                 let err_txt = res.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
@@ -477,6 +503,7 @@ impl AsrEngine for CrisperWhisperAsr {
                             }
                             let remaining = files.len() - i;
                             items.extend((0..remaining).map(|_| None));
+                            metas.extend((0..remaining).map(|_| BatchItemMeta::default()));
                             failed += remaining;
                             break;
                         }
@@ -494,13 +521,23 @@ impl AsrEngine for CrisperWhisperAsr {
                     }
                     let remaining = files.len() - i;
                     items.extend((0..remaining).map(|_| None));
+                    metas.extend((0..remaining).map(|_| BatchItemMeta::default()));
                     failed += remaining;
                     break;
                 }
             }
+            let item_meta = |lang_code: &str| BatchItemMeta {
+                detected_lang: if !per_file_lang || langid_available {
+                    Some(lang_code.to_string())
+                } else {
+                    None
+                },
+                ..Default::default()
+            };
             match res {
                 Ok(words) => {
                     items.push(Some(self.words_to_text(&words)));
+                    metas.push(item_meta(&resolved_lang));
                     success_count += 1;
                 }
                 Err(first_err) => {
@@ -508,6 +545,7 @@ impl AsrEngine for CrisperWhisperAsr {
                     match self.request_words_normalized(&client, f, &resolved_lang) {
                         Ok(words) => {
                             items.push(Some(self.words_to_text(&words)));
+                            metas.push(item_meta(&resolved_lang));
                             success_count += 1;
                         }
                         Err(norm_err) => {
@@ -518,6 +556,7 @@ impl AsrEngine for CrisperWhisperAsr {
                                 error = Some(msg);
                             }
                             items.push(None);
+                            metas.push(BatchItemMeta::default());
                             if self.backend != "cpu" && self.allow_cpu_fallback && !client.is_healthy() {
                                 if let Ok(cpu_client) = self.switch_to_cpu("сервер CrisperWhisper перестал отвечать") {
                                     client = cpu_client;
@@ -537,7 +576,7 @@ impl AsrEngine for CrisperWhisperAsr {
                 error.as_deref().unwrap_or("-")
             );
         }
-        BatchTranscription { items, error, failed }
+        BatchTranscription { items, metas, error, failed }
     }
 
     fn transcribe_with_diar(&mut self, wav: &Path, turns: &[Turn], lang: &str) -> Result<Vec<Segment>, AsrError> {
@@ -569,11 +608,30 @@ mod tests {
         let files = vec![PathBuf::from("dummy.wav")];
         let res = asr.transcribe_many(&files, "eo");
         assert_eq!(res.items.len(), 1);
+        assert_eq!(res.metas.len(), 1);
         assert!(res.items[0].is_none());
         assert_eq!(res.failed, 1);
         let err = res.error.expect("language error must be reported");
         assert!(err.contains("CrisperWhisper"), "unexpected error: {err}");
         assert!(err.contains("Esperanto") || err.contains("не поддерживает"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn batch_auto_mode_aligns_metas_when_server_missing() {
+        let mut asr = CrisperWhisperAsr::new(
+            "missing-server.exe",
+            "missing-model.gguf",
+            "missing.dll",
+            "missing-langid.gguf",
+            "cpu",
+            "verbatim",
+        );
+        let files = vec![PathBuf::from("a.wav"), PathBuf::from("b.wav")];
+        let res = asr.transcribe_many(&files, "auto");
+        assert_eq!(res.items.len(), 2);
+        assert_eq!(res.metas.len(), 2);
+        assert_eq!(res.failed, 2);
+        assert!(res.error.is_some());
     }
 
     #[test]

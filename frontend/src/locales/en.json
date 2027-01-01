@@ -850,7 +850,8 @@
       "tip": "Names and brands (capitalised in the source: Google, iPhone, Wi-Fi), numbers and \"keep\" glossary terms stay. The voice model reads a left English word with an accent."
     },
     "asrTitle": "Transcript Verification via ASR (QC)",
-    "asrDesc": "Automatic transcription check via Whisper ASR",
+    "asrDesc": "Automatic dub check via ASR and language detection (disabling speeds up synthesis)",
+    "asrTip": "Verifies generated audio against the target dub text: language autodetect (ASR + windowed VoxLingua107), foreign words, source/reference leaks and text match",
     "asrWarnTip": "ASR QC did not confirm this line ({{reason}}) — please review it",
     "multitakeTitle": "Multi-take Selection (3 takes)",
     "multitakeDesc": "Generate 3 takes per phrase and pick the best timing",
