@@ -52,6 +52,19 @@ function fmtT(s: number) {
 // Имя файла из пути (Windows/POSIX-разделители); fallback — сам путь.
 const baseName = (path: string) => path.split(/[\\/]/).pop() || path;
 
+// Всплывающая панель всегда внутри окна: открываем в сторону с большим запасом места,
+// ограничивая высоту этим запасом (лишнее уходит во внутренний скролл).
+function popoverStyle(anchor: { left: number; top: number; bottom: number }, width = 256): React.CSSProperties {
+  const margin = 12, gap = 4;
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const spaceBelow = Math.max(0, vh - margin - (anchor.bottom + gap));
+  const spaceAbove = Math.max(0, anchor.top - gap - margin);
+  const left = Math.max(margin, Math.min(vw - width - margin, anchor.left));
+  return spaceAbove > spaceBelow
+    ? { left, bottom: Math.max(margin, vh - anchor.top + gap), maxHeight: spaceAbove }
+    : { left, top: anchor.bottom + gap, maxHeight: spaceBelow };
+}
+
 // Начальный playhead: ?t=SEC из URL (deep-link на кадр — для скринов/шаринга), иначе 0с.
 const initialScrub = (): number => {
   try {
@@ -4643,7 +4656,7 @@ function Editor() {
   const [isRegrouping, setIsRegrouping] = useState(false);           // индикатор пересборки фраз (сплит+склейка)
   const [regroupProgress, setRegroupProgress] = useState<number | null>(null);
   const [regroupModal, setRegroupModal] = useState<{ summary: import("./lib/api").RegroupSummary; texts: Record<string, string> } | null>(null);
-  const [voiceMenuSeg, setVoiceMenuSeg] = useState<{ id: string; x: number; y: number } | null>(null); // всплывающее меню голоса/спикера фразы
+  const [voiceMenuSeg, setVoiceMenuSeg] = useState<{ id: string; left: number; top: number; bottom: number } | null>(null); // всплывающее меню голоса/спикера фразы
   const [donorInput, setDonorInput] = useState<string>("");           // ввод номера фразы-донора для чистого клона
   const [showExportModal, setShowExportModal] = useState(false);
   useEffect(() => {
@@ -4655,7 +4668,7 @@ function Editor() {
   const [showHiggsModal, setShowHiggsModal] = useState(false);
   const [showDramaModal, setShowDramaModal] = useState(false);
   const [subsViewMode, setSubsViewMode] = useState<"cards" | "table">("cards");
-  const [actorPickerState, setActorPickerState] = useState<{ targetIds: string[]; x: number; y: number } | null>(null);
+  const [actorPickerState, setActorPickerState] = useState<{ targetIds: string[]; left: number; top: number; bottom: number } | null>(null);
   const [actorInputDraft, setActorInputDraft] = useState("");
   const [isDragSelecting, setIsDragSelecting] = useState(false);
   const [dragStartIndex, setDragStartIndex] = useState<number | null>(null);
@@ -5954,12 +5967,12 @@ function Editor() {
   const cbActorPicker = useCallback((segId: string, rect: DOMRect) => {
     const curSel = editorActionsRef.current.selSegs;
     const targetIds = (curSel.has(segId) || curSel.size > 1) && curSel.size > 0 ? [...curSel] : [segId];
-    setActorPickerState({ targetIds, x: rect.left, y: rect.bottom + 4 });
+    setActorPickerState({ targetIds, left: rect.left, top: rect.top, bottom: rect.bottom });
   }, []);
   const cbMoveSeg = useCallback((segId: string, dir: "up" | "down") => { void editorActionsRef.current.moveSeg(segId, dir); }, []);
   const cbVoiceMenu = useCallback((segId: string, rect: DOMRect) => {
     const curMenu = editorActionsRef.current.voiceMenuSeg;
-    setVoiceMenuSeg(curMenu?.id === segId ? null : { id: segId, x: rect.left, y: rect.bottom + 4 });
+    setVoiceMenuSeg(curMenu?.id === segId ? null : { id: segId, left: rect.left, top: rect.top, bottom: rect.bottom });
   }, []);
   const cbPlaySeg = useCallback((seg: Project["segments"][number]) => editorActionsRef.current.playSeg(seg), []);
   const cbPlaySolo = useCallback((segId: string) => editorActionsRef.current.playSoloSeg(segId), []);
@@ -7594,15 +7607,12 @@ function Editor() {
           await assignActorToSegments(ids, trimmed);
         };
 
-        const topPos = Math.min(window.innerHeight - 340, Math.max(10, actorPickerState.y));
-        const leftPos = Math.min(window.innerWidth - 260, Math.max(10, actorPickerState.x - 120));
-
         return (
           <>
             <div className="fixed inset-0 z-50 bg-transparent" onClick={() => setActorPickerState(null)} />
             <div
-              style={{ top: `${topPos}px`, left: `${leftPos}px` }}
-              className="fixed z-50 w-64 bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl shadow-2xl p-3 space-y-2.5 text-xs select-none"
+              style={popoverStyle(actorPickerState)}
+              className="fixed z-50 w-64 overflow-y-auto bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl shadow-2xl p-3 space-y-2.5 text-xs select-none [&::-webkit-scrollbar]:w-1 [&::-webkit-scrollbar-thumb]:bg-white/20"
             >
               {/* Header */}
               <div className="flex items-center justify-between border-b border-[var(--color-border)]/60 pb-1.5">
@@ -7751,15 +7761,12 @@ function Editor() {
           pushActivity(actLabel, "work");
         };
 
-        const topPos = Math.max(12, Math.min(window.innerHeight - 480, voiceMenuSeg.y));
-        const leftPos = Math.max(12, Math.min(window.innerWidth - 280, voiceMenuSeg.x));
-
         return (
           <>
             <div className="fixed inset-0 z-50 bg-transparent" onClick={() => setVoiceMenuSeg(null)} />
             <div
-              style={{ top: `${topPos}px`, left: `${leftPos}px` }}
-              className="fixed z-50 w-64 max-h-[calc(100vh-24px)] overflow-y-auto bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl shadow-2xl p-2.5 space-y-2.5 text-[11px] select-none [&::-webkit-scrollbar]:w-1 [&::-webkit-scrollbar-thumb]:bg-white/20"
+              style={popoverStyle(voiceMenuSeg)}
+              className="fixed z-50 w-64 overflow-y-auto bg-[var(--color-surface)] border border-[var(--color-border)] rounded-xl shadow-2xl p-2.5 space-y-2.5 text-[11px] select-none [&::-webkit-scrollbar]:w-1 [&::-webkit-scrollbar-thumb]:bg-white/20"
             >
               {/* Header */}
               <div className="flex items-center justify-between border-b border-[var(--color-border)]/60 pb-1.5">
