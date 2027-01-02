@@ -496,6 +496,278 @@ fn segment_word_bounds(s: &Segment) -> Option<(f64, f64)> {
     }
 }
 
+/// Нормализация слова для проверки повтора на границе оторванного сегмента.
+fn norm_orphan_word(w: &str) -> String {
+    w.trim()
+        .trim_matches(|c: char| {
+            matches!(
+                c,
+                '.' | ',' | '!' | '?' | '…' | ';' | ':' | '"' | '\'' | '«' | '»' | '„' | '“' | '”'
+                    | '‘' | '’' | '(' | ')' | '[' | ']' | '-' | '—' | '–'
+            )
+        })
+        .to_lowercase()
+}
+
+/// Заканчивается ли фрагмент любым знаком завершения предложения или клаузы.
+/// Запятые и тире исключают обращения/вводные («But, Romeo,», «You know,», «Father,»).
+fn ends_with_any_boundary_punct(text: &str) -> bool {
+    let trimmed = text.trim_end().trim_end_matches(|c: char| {
+        matches!(c, '"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}')
+    });
+    trimmed.ends_with([
+        '.', '!', '?', '…', ',', ';', ':', '-', '—', '–',
+        '。', '！', '？', '؟', '۔', '、', '，', '；', '：', '،',
+    ])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrphanKind {
+    Continuation, // next начинается со строчной буквы ("A" + "story for...")
+    Repeat,       // 1 слово, повторяющее первое слово next ("What" + "what will...")
+}
+
+/// Строгий детектор оторванного CrisperWhisper-фрагмента: ровно 1 слово без пунктуации
+/// перед паузой > SEG_MAX_GAP (0.8с), после которой идёт продолжение со строчной буквы или повтор.
+fn classify_crisper_orphan(cur: &Segment, nxt: &Segment) -> Option<OrphanKind> {
+    let cur_txt = cur.src_text.trim();
+    let nxt_txt = nxt.src_text.trim();
+    if cur_txt.is_empty() || nxt_txt.is_empty() {
+        return None;
+    }
+    if ends_with_any_boundary_punct(cur_txt) {
+        return None;
+    }
+    if cur_txt.split_whitespace().count() != 1 {
+        return None;
+    }
+    let (_, cur_end) = segment_word_bounds(cur).unwrap_or((cur.start, cur.end));
+    let (nxt_start, _) = segment_word_bounds(nxt).unwrap_or((nxt.start, nxt.end));
+    if nxt_start - cur_end <= dub_asr::SEG_MAX_GAP {
+        return None;
+    }
+    let first_next = nxt_txt.split_whitespace().next()?;
+    let next_is_lower = first_next
+        .chars()
+        .find(|c| c.is_alphabetic())
+        .is_some_and(char::is_lowercase);
+    let is_repeat = {
+        let a = norm_orphan_word(cur_txt);
+        !a.is_empty() && a == norm_orphan_word(first_next)
+    };
+    if is_repeat {
+        Some(OrphanKind::Repeat)
+    } else if next_is_lower {
+        Some(OrphanKind::Continuation)
+    } else {
+        None
+    }
+}
+
+/// Индекс склеенной фразы и исходное узкое окно следующей реплики для опционального Qwen3 FA.
+struct RepairedOrphan {
+    seg_index: usize,
+    anchor_start: f64,
+    anchor_end: f64,
+}
+
+/// Склеить одиночные оторванные слова CrisperWhisper к началу следующей фразы
+/// (без растягивания через паузу; при повторе — убрать строчный дубликат).
+fn merge_crisper_orphans(segs: &mut Vec<Segment>) -> Vec<RepairedOrphan> {
+    if segs.len() < 2 {
+        return Vec::new();
+    }
+    let mut out: Vec<Segment> = Vec::with_capacity(segs.len());
+    let mut repaired: Vec<RepairedOrphan> = Vec::new();
+    let src = std::mem::take(segs);
+    let mut i = 0usize;
+
+    while i < src.len() {
+        if i + 1 < src.len() {
+            if let Some(kind) = classify_crisper_orphan(&src[i], &src[i + 1]) {
+                let orphan_tok = src[i].src_text.trim();
+                let mut merged = src[i + 1].clone();
+                let (nxt_w_start, nxt_w_end) =
+                    segment_word_bounds(&merged).unwrap_or((merged.start, merged.end));
+                let lead_pad = (nxt_w_start - merged.start).max(0.0);
+
+                match kind {
+                    OrphanKind::Repeat => {
+                        let first_tok = merged.src_text.split_whitespace().next().unwrap_or("");
+                        let rest: String = merged
+                            .src_text
+                            .split_whitespace()
+                            .skip(1)
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        let trailing: String = first_tok
+                            .chars()
+                            .rev()
+                            .take_while(|c| !c.is_alphanumeric())
+                            .collect::<Vec<_>>()
+                            .into_iter()
+                            .rev()
+                            .collect();
+                        let repl = if trailing.is_empty() || orphan_tok.ends_with(&trailing) {
+                            orphan_tok.to_string()
+                        } else {
+                            format!("{orphan_tok}{trailing}")
+                        };
+                        if let Some(Value::Array(words)) = merged.extra.get_mut("words") {
+                            if let Some(Value::Object(obj)) = words.first_mut() {
+                                obj.insert("word".into(), Value::String(repl.clone()));
+                            }
+                        }
+                        merged.src_text = if rest.is_empty() {
+                            repl
+                        } else {
+                            format!("{repl} {rest}")
+                        };
+                    }
+                    OrphanKind::Continuation => {
+                        let est_dur = 0.05f64;
+                        let prev_limit = out.last().map(|s| s.end + 0.05).unwrap_or(0.0);
+                        let placed_start = (nxt_w_start - est_dur).max(prev_limit).min(nxt_w_start);
+
+                        let mut new_words: Vec<Value> = vec![json!({
+                            "word": orphan_tok,
+                            "start": placed_start,
+                            "end": nxt_w_start,
+                        })];
+                        if let Some(Value::Array(existing)) = merged.extra.get("words") {
+                            new_words.extend(existing.clone());
+                        }
+                        merged.extra.insert("words".into(), Value::Array(new_words));
+                        merged.src_text = format!(
+                            "{orphan_tok} {}",
+                            merged.src_text.trim_start()
+                        );
+                        merged.start = (placed_start - lead_pad)
+                            .max(prev_limit)
+                            .min(placed_start)
+                            .max(0.0);
+                    }
+                }
+
+                // Всегда сохраняем спикера основной фразы (ранний вздох часто попадал в чужой turn).
+                let seg_index = out.len();
+                repaired.push(RepairedOrphan {
+                    seg_index,
+                    anchor_start: nxt_w_start,
+                    anchor_end: nxt_w_end,
+                });
+                out.push(merged);
+                i += 2;
+                continue;
+            }
+        }
+        out.push(src[i].clone());
+        i += 1;
+    }
+
+    for (idx, s) in out.iter_mut().enumerate() {
+        s.id = format!("s{idx}");
+    }
+    *segs = out;
+    repaired
+}
+
+/// Уточнить пословные границы ТОЛЬКО склеенных кандидатов CrisperWhisper на узком окне.
+/// Безопасно пропускается, если qwen3-forced-aligner не скачан, язык не поддерживается или произошёл сбой.
+fn refine_crisper_orphans_with_fa(
+    segs: &mut [Segment],
+    repaired: &[RepairedOrphan],
+    asr_wav: &std::path::Path,
+    models_root: &std::path::Path,
+    lang: &str,
+    progress: &Progress,
+) {
+    if repaired.is_empty() {
+        return;
+    }
+    if !dub_asr::forced::verified_model_ready(models_root) {
+        return;
+    }
+    let Ok(norm_lang) = dub_asr::forced::normalize_language(lang) else {
+        return;
+    };
+    let Ok(mut aligner) = dub_asr::forced::Aligner::load(models_root) else {
+        return;
+    };
+    let Ok((samples, _)) = dub_asr::load_wav_16k_mono(asr_wav) else {
+        return;
+    };
+    if samples.is_empty() {
+        return;
+    }
+
+    let mut inputs: Vec<dub_asr::forced::Input> = Vec::with_capacity(repaired.len());
+    let mut map_idx: Vec<usize> = Vec::with_capacity(repaired.len());
+    let mut prev_end = 0.0f64;
+    for r in repaired {
+        let s = &segs[r.seg_index];
+        let start = r.anchor_start.max(prev_end);
+        let end = r.anchor_end;
+        if !start.is_finite() || !end.is_finite() || end <= start || s.src_text.trim().is_empty() {
+            continue;
+        }
+        prev_end = end;
+        inputs.push(dub_asr::forced::Input {
+            id: s.id.clone(),
+            text: s.src_text.clone(),
+            start,
+            end,
+        });
+        map_idx.push(r.seg_index);
+    }
+    if inputs.is_empty() {
+        return;
+    }
+
+    emit(
+        progress,
+        "asr",
+        &format!("уточнение {} склеенных фраз CrisperWhisper (Qwen3 FA)", inputs.len()),
+    );
+    let Ok(outcomes) = aligner.align_with_language(&inputs, &samples, &norm_lang, &|_, _| {}) else {
+        return;
+    };
+
+    let mut applied = 0usize;
+    for (pos, outcome) in outcomes.into_iter().enumerate() {
+        let Some(aligned) = outcome.aligned else {
+            continue;
+        };
+        let seg_idx = map_idx[pos];
+        let prev_limit = if seg_idx > 0 { segs[seg_idx - 1].end } else { 0.0 };
+        let next_limit = if seg_idx + 1 < segs.len() {
+            segs[seg_idx + 1].start
+        } else {
+            f64::INFINITY
+        };
+        if aligned.start < prev_limit || aligned.end > next_limit {
+            continue;
+        }
+        let s = &mut segs[seg_idx];
+        s.start = aligned.start;
+        s.end = aligned.end;
+        let words: Vec<Value> = aligned
+            .words
+            .iter()
+            .map(|w| json!({ "word": w.word, "start": w.start, "end": w.end }))
+            .collect();
+        s.extra.insert("words".into(), Value::Array(words));
+        applied += 1;
+    }
+    if applied > 0 {
+        emit(
+            progress,
+            "asr",
+            &format!("уточнено границ CrisperWhisper (Qwen3 FA): {applied}/{}", inputs.len()),
+        );
+    }
+}
+
 /// Слить короткие огрызки ОДНОГО спикера в одну фразу (#115). Whisper дробит предложение на «If» +
 /// «they find you.» — каждый огрызок озвучивается отдельно и звучит рвано. Клеим сосед в предыдущий,
 /// если: тот же спикер, зазор < 0.35с, хотя бы один из двух короткий (<1.6с), суммарно ≤12с и <200 симв.
@@ -860,6 +1132,31 @@ pub fn run(args: &AnalyzeArgs, paths: &AnalyzePaths, progress: &Progress) -> Res
         (segs, nsp)
     };
 
+    if paths.import_subs.is_none()
+        && matches!(paths.asr, crate::models::AsrChoice::CrisperWhisper { .. })
+    {
+        let repaired = merge_crisper_orphans(&mut segments);
+        if !repaired.is_empty() {
+            emit(
+                progress,
+                "asr",
+                &format!("ремонт оторванных слов CrisperWhisper: {} пар(ы)", repaired.len()),
+            );
+            // При auto_align все сегменты всё равно перевыровняются чуть ниже на уже исправленных узких окнах.
+            if !args.auto_align {
+                let fa_lang = detected_language.as_deref().unwrap_or(&args.src_lang);
+                refine_crisper_orphans_with_fa(
+                    &mut segments,
+                    &repaired,
+                    &asr_wav,
+                    &paths.models_root,
+                    fa_lang,
+                    progress,
+                );
+            }
+        }
+    }
+
     // Слияние коротких огрызков (#115): whisper режет «If they find you» на «If» + «they find you.» —
     // каждый огрызок TTS-ится отдельно и звучит рвано. Клеим near-continuous короткие реплики ОДНОГО
     // спикера в одну фразу (не для import_subs — там реплики уже цельные из сабов).
@@ -1212,5 +1509,168 @@ mod tests {
         assert_eq!(segs[0].src_text, "If you go.");
         assert!((segs[0].start - 0.46).abs() < 1e-6);
         assert!((segs[0].end - 1.88).abs() < 1e-6);
+    }
+
+    fn seg_with_phrase(
+        id: &str,
+        start: f64,
+        end: f64,
+        speaker: &str,
+        words: &[(&str, f64, f64)],
+    ) -> Segment {
+        let mut extra = serde_json::Map::new();
+        let arr: Vec<Value> = words
+            .iter()
+            .map(|(w, ws, we)| json!({ "word": w, "start": ws, "end": we }))
+            .collect();
+        extra.insert("words".into(), Value::Array(arr));
+        let src_text = words
+            .iter()
+            .map(|(w, _, _)| *w)
+            .collect::<Vec<_>>()
+            .join(" ");
+        Segment {
+            id: id.to_string(),
+            start,
+            end,
+            speaker: Some(speaker.to_string()),
+            src_text,
+            tgt_text: String::new(),
+            voice: None,
+            dirty: false,
+            ckpt: None,
+            extra,
+        }
+    }
+
+    #[test]
+    fn crisper_orphan_merges_continuation_to_next_start() {
+        let mut segs = vec![
+            seg_with_phrase("s0", 73.12, 73.34, "0", &[("A", 73.16, 73.26)]),
+            seg_with_phrase(
+                "s1",
+                75.30,
+                76.98,
+                "0",
+                &[
+                    ("story", 75.34, 75.74),
+                    ("for", 75.74, 75.94),
+                    ("my", 75.94, 76.14),
+                    ("grandchildren.", 76.14, 76.90),
+                ],
+            ),
+        ];
+        let repaired = merge_crisper_orphans(&mut segs);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].src_text, "A story for my grandchildren.");
+        assert!(segs[0].start >= 75.20, "start не должен тянуться к 73.12: {}", segs[0].start);
+        assert!((segs[0].end - 76.98).abs() < 1e-6);
+        assert!((repaired[0].anchor_start - 75.34).abs() < 1e-6);
+        assert!((repaired[0].anchor_end - 76.90).abs() < 1e-6);
+    }
+
+    #[test]
+    fn crisper_orphan_merges_repeat_and_uses_next_speaker() {
+        let mut segs = vec![
+            seg_with_phrase("s0", 82.98, 83.46, "0", &[("What", 83.02, 83.38)]),
+            seg_with_phrase(
+                "s1",
+                87.34,
+                88.68,
+                "1",
+                &[
+                    ("what", 87.38, 87.51),
+                    ("will", 87.51, 87.70),
+                    ("we", 87.70, 87.84),
+                    ("tell", 87.84, 88.08),
+                    ("the", 88.08, 88.22),
+                    ("king?", 88.22, 88.60),
+                ],
+            ),
+        ];
+        let repaired = merge_crisper_orphans(&mut segs);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].src_text, "What will we tell the king?");
+        assert_eq!(segs[0].speaker.as_deref(), Some("1"));
+        assert!((segs[0].start - 87.34).abs() < 1e-6);
+        let words = segs[0].extra.get("words").and_then(Value::as_array).unwrap();
+        assert_eq!(words[0].get("word").and_then(Value::as_str), Some("What"));
+    }
+
+    #[test]
+    fn crisper_orphan_merges_its_coming_back() {
+        let mut segs = vec![
+            seg_with_phrase("s0", 586.82, 587.00, "0", &[("It's", 586.86, 586.92)]),
+            seg_with_phrase(
+                "s1",
+                591.58,
+                592.38,
+                "0",
+                &[("coming", 591.62, 591.90), ("back.", 591.90, 592.30)],
+            ),
+        ];
+        let repaired = merge_crisper_orphans(&mut segs);
+        assert_eq!(repaired.len(), 1);
+        assert_eq!(segs.len(), 1);
+        assert_eq!(segs[0].src_text, "It's coming back.");
+        assert!(segs[0].start >= 591.50 && segs[0].start <= 591.62);
+    }
+
+    #[test]
+    fn crisper_orphan_preserves_terminal_comma_multiword_and_short_gaps() {
+        let mut segs = vec![
+            seg_with_phrase("s0", 1.0, 1.4, "0", &[("Yes.", 1.04, 1.32)]),
+            seg_with_phrase("s1", 3.0, 4.0, "0", &[("you", 3.04, 3.2), ("know.", 3.2, 3.92)]),
+            seg_with_phrase("s2", 6.0, 6.4, "0", &[("No.", 6.04, 6.32)]),
+            seg_with_phrase("s3", 8.0, 9.0, "0", &[("have", 8.04, 8.2), ("trust.", 8.2, 8.92)]),
+            seg_with_phrase("s4", 11.0, 11.4, "0", &[("Bjorn,", 11.04, 11.32)]),
+            seg_with_phrase("s5", 13.0, 14.0, "0", &[("your", 13.04, 13.2), ("call.", 13.2, 13.92)]),
+            // 2 слова ("The truth") — исключены правилом wc == 1
+            seg_with_phrase("s6", 16.0, 16.5, "0", &[("The", 16.04, 16.15), ("truth", 16.15, 16.42)]),
+            seg_with_phrase("s7", 18.0, 19.0, "0", &[("that", 18.04, 18.2), ("remains.", 18.2, 18.92)]),
+            // Заглавная буква следующей фразы и не повтор
+            seg_with_phrase("s8", 21.0, 21.3, "0", &[("Wait", 21.04, 21.22)]),
+            seg_with_phrase("s9", 23.0, 24.0, "0", &[("On", 23.04, 23.2), ("command.", 23.2, 23.92)]),
+            // Короткая пауза <= 0.8с
+            seg_with_phrase("s10", 26.0, 26.2, "0", &[("A", 26.04, 26.12)]),
+            seg_with_phrase("s11", 26.5, 27.5, "0", &[("story.", 26.54, 27.42)]),
+        ];
+        let repaired = merge_crisper_orphans(&mut segs);
+        assert!(repaired.is_empty());
+        assert_eq!(segs.len(), 12);
+    }
+
+    #[test]
+    fn crisper_orphan_fa_gracefully_skips_missing_model() {
+        let mut segs = vec![seg_with_phrase(
+            "s0",
+            75.25,
+            76.98,
+            "0",
+            &[
+                ("A", 75.29, 75.34),
+                ("story.", 75.34, 76.90),
+            ],
+        )];
+        let repaired = vec![RepairedOrphan {
+            seg_index: 0,
+            anchor_start: 75.34,
+            anchor_end: 76.90,
+        }];
+        let before = segs[0].clone();
+        let cb = |_: Value| {};
+        refine_crisper_orphans_with_fa(
+            &mut segs,
+            &repaired,
+            std::path::Path::new("missing.wav"),
+            std::path::Path::new("missing-models-root"),
+            "en",
+            &cb,
+        );
+        assert_eq!(segs[0].start, before.start);
+        assert_eq!(segs[0].end, before.end);
+        assert_eq!(segs[0].src_text, before.src_text);
     }
 }

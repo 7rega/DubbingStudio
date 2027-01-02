@@ -94,6 +94,73 @@ impl std::fmt::Debug for CrisperWhisperAsr {
     }
 }
 
+/// Выбрать наиболее речевое 30-секундное окно для VoxLingua107 (в пределах первых 5 минут аудио),
+/// чтобы тихое вступление или паузы не сбивали автоопределение языка (напр. `mg` вместо `en`).
+fn select_langid_window(pcm: &[f32], sr: usize) -> &[f32] {
+    let win_len = 30 * sr;
+    if sr == 0 || pcm.len() <= win_len {
+        return pcm;
+    }
+    let scan_end = pcm.len().min(300 * sr);
+    let frame_len = (sr / 10).max(1); // 100 мс
+    let n_frames = scan_end / frame_len;
+    if n_frames == 0 {
+        return &pcm[..win_len];
+    }
+
+    let mut frame_rms: Vec<f32> = Vec::with_capacity(n_frames);
+    let mut peak_rms = 0.0f32;
+    for i in 0..n_frames {
+        let a = i * frame_len;
+        let b = a + frame_len;
+        let sum_sq: f64 = pcm[a..b].iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let rms = (sum_sq / frame_len as f64).sqrt() as f32;
+        if rms > peak_rms {
+            peak_rms = rms;
+        }
+        frame_rms.push(rms);
+    }
+
+    let active_thr = (peak_rms * 0.15).max(0.015);
+    let win_frames = (win_len / frame_len).max(1).min(n_frames);
+    let step_frames = (5 * sr / frame_len).max(1); // шаг 5 с
+
+    let mut best_start_frame = 0usize;
+    let mut best_active = 0usize;
+    let mut best_mean = -1.0f64;
+
+    let mut start_frame = 0usize;
+    let last_start = n_frames - win_frames;
+    loop {
+        let slice = &frame_rms[start_frame..start_frame + win_frames];
+        let mut active = 0usize;
+        let mut sum = 0.0f64;
+        for &r in slice {
+            if r >= active_thr {
+                active += 1;
+            }
+            sum += r as f64;
+        }
+        let mean = sum / win_frames as f64;
+        if active > best_active || (active == best_active && mean > best_mean) {
+            best_active = active;
+            best_mean = mean;
+            best_start_frame = start_frame;
+        }
+        if start_frame >= last_start {
+            break;
+        }
+        start_frame = (start_frame + step_frames).min(last_start);
+    }
+
+    if best_active == 0 {
+        return &pcm[..win_len];
+    }
+    let start_sample = best_start_frame * frame_len;
+    let end_sample = (start_sample + win_len).min(pcm.len());
+    &pcm[start_sample..end_sample]
+}
+
 impl CrisperWhisperAsr {
     pub fn new(
         server_bin: impl Into<PathBuf>,
@@ -145,8 +212,7 @@ impl CrisperWhisperAsr {
         }
 
         let (pcm, _) = crate::load_wav_16k_mono(wav)?;
-        let head_len = pcm.len().min(30 * 16_000);
-        let head = &pcm[..head_len];
+        let head = select_langid_window(&pcm, 16_000);
 
         let guess = audiocpp::tcpp::detect_language(&self.tcpp_dll, &self.langid_model, head, &[])
             .map_err(|e| AsrError::Transcribe(format!("VoxLingua107: {e}")))?;
@@ -658,5 +724,41 @@ mod tests {
         let msg = res.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(msg.contains("CPU-fallback отключён"), "unexpected error: {msg}");
         assert_eq!(asr.backend, "gpu");
+    }
+
+    #[test]
+    fn langid_window_short_audio_returns_full() {
+        let sr = 16_000usize;
+        let pcm = vec![0.1f32; 10 * sr];
+        let win = select_langid_window(&pcm, sr);
+        assert_eq!(win.len(), 10 * sr);
+    }
+
+    #[test]
+    fn langid_window_skips_silent_intro() {
+        let sr = 16_000usize;
+        let mut pcm = vec![0.0f32; 40 * sr];
+        pcm.extend(vec![0.2f32; 30 * sr]);
+        let win = select_langid_window(&pcm, sr);
+        assert_eq!(win.len(), 30 * sr);
+        assert!(win.iter().all(|&x| x > 0.1));
+    }
+
+    #[test]
+    fn langid_window_prefers_sustained_speech_over_brief_spike() {
+        let sr = 16_000usize;
+        let mut pcm = vec![0.0f32; 90 * sr];
+        // Короткий громкий щелчок 0.5 с в начале.
+        for x in &mut pcm[sr..(sr + sr / 2)] {
+            *x = 0.9;
+        }
+        // Устойчивая речь 20 с на 45–65 с.
+        for x in &mut pcm[(45 * sr)..(65 * sr)] {
+            *x = 0.2;
+        }
+        let win = select_langid_window(&pcm, sr);
+        assert_eq!(win.len(), 30 * sr);
+        let speech_samples = win.iter().filter(|&&x| (x - 0.2).abs() < 1e-4).count();
+        assert_eq!(speech_samples, 20 * sr);
     }
 }
