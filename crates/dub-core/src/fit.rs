@@ -79,8 +79,11 @@ pub fn calibrate(samples: impl IntoIterator<Item = (usize, f64)>) -> Option<Cali
     (median > 0.0).then_some(Calib { cps: median, samples: n })
 }
 
-/// Короче слот не бывает: у реплики без паузы до соседа всё равно есть место на выдох.
+/// Короче слот не бывает для оценки целевой длительности/скорости генерации TTS (`tts_speed`).
 pub const MIN_SLOT: f64 = 0.3;
+/// Абсолютный минимум жёсткой границы `room` (защита от деления на ноль): позволяет не сдвигать
+/// соседнюю фразу даже на ультракоротком зазоре (< 0.3 с).
+pub const MIN_HARD_ROOM: f64 = 0.05;
 /// Потолок ускорения в режиме `Strict` (жёсткий синхрон).
 pub const CAP_STRICT: f64 = 4.0;
 /// Безопасный коридор адаптации скорости генерации TTS по языковому темпу (`table_cps`).
@@ -111,7 +114,8 @@ pub enum TimingMode {
     /// cap допускается лишь чтобы не выйти за `room`. Замедление — не ниже `NATURAL_MAX_SLOW`.
     #[default]
     Natural,
-    /// Строгий синхрон: точные границы реплики (`end - start - lead_in`) и ускорение до `4.0×`.
+    /// Строгий синхрон: подгонка к оригинальному концу реплики от фактического старта (с учётом
+    /// границы `room`, чтобы компенсировать накопленный сдвиг) и ускорение до `4.0×`.
     Strict,
     /// Без ускорения: 100% чистый выход TTS (без адаптации скорости, без сжатия пауз и без `atempo`).
     Free,
@@ -172,9 +176,11 @@ pub struct Slot {
 /// Слот реплики [seg_start, seg_end], укладываемой с момента `at` (не раньше начала реплики), до начала
 /// следующей реплики `next_start`.
 pub fn slot(seg_start: f64, seg_end: f64, at: f64, next_start: f64, rules: &FitRules) -> Slot {
-    let room = (next_start - at).max(MIN_SLOT);
+    let room = (next_start - at).max(MIN_HARD_ROOM);
     let target = match rules.mode {
-        TimingMode::Strict => (seg_end - seg_start).max(MIN_SLOT),
+        // Strict: стремится к оригинальному концу реплики от фактического `at` (компенсируя отставание),
+        // но никогда не выходит за жёсткую границу room.
+        TimingMode::Strict => (seg_end - at).max(MIN_SLOT).min(room),
         // Natural целится в длительность самой реплики, но никогда не дальше жёсткой границы room.
         TimingMode::Natural => (seg_end - seg_start).max(MIN_SLOT).min(room),
         TimingMode::Free => room,
@@ -227,8 +233,8 @@ pub fn plan_natural_fit(
     pause_squeeze: bool,
     already_squeezed: bool,
 ) -> NaturalFitAction {
-    let room = room.max(MIN_SLOT);
-    let target = target.max(MIN_SLOT).min(room);
+    let room = room.max(MIN_HARD_ROOM);
+    let target = target.max(MIN_HARD_ROOM).min(room);
     if actual <= 0.05 {
         return NaturalFitAction::Untouched;
     }
@@ -267,7 +273,7 @@ pub fn plan_natural_fit(
 
 /// Во сколько раз клип длиннее слота.
 pub fn needed(raw_secs: f64, target: f64) -> f64 {
-    if target > 0.05 {
+    if target > 0.01 {
         raw_secs / target
     } else {
         1.0
@@ -414,15 +420,46 @@ mod tests {
         let short_nat = slot(1.0, 2.0, 1.0, 2.0, &NATURAL);
         assert!((short_nat.target - 1.0).abs() < 1e-9 && short_nat.cap == SHORT_SLOT_CAP);
 
-        // Strict targets exact subtitle boundaries and allows up to CAP_STRICT.
+        // Strict targets original end from actual `at` (catches up on drift), clamped to room, up to CAP_STRICT.
         let st = slot(1.0, 2.0, 1.0, 4.0, &STRICT);
         assert!((st.target - 1.0).abs() < 1e-9 && st.cap == CAP_STRICT);
+        let st_delayed = slot(1.0, 2.0, 1.4, 4.0, &STRICT);
+        assert!((st_delayed.target - 0.6).abs() < 1e-9 && st_delayed.cap == CAP_STRICT);
+        let st_tight = slot(1.0, 5.0, 1.0, 2.5, &STRICT);
+        assert!((st_tight.room - 1.5).abs() < 1e-9 && (st_tight.target - 1.5).abs() < 1e-9);
 
         // Free uses room and never speeds up (cap = 1.0).
         let fr = slot(1.0, 2.0, 1.0, 4.0, &FREE);
         assert!((fr.target - 3.0).abs() < 1e-9 && fr.cap == 1.0);
 
-        assert_eq!(slot(3.0, 3.1, 3.0, 3.1, &NATURAL).target, MIN_SLOT);
+        // Tight gaps < MIN_SLOT keep actual hard room (>= MIN_HARD_ROOM) to never push the neighbor.
+        let tiny = slot(3.0, 3.1, 3.0, 3.1, &NATURAL);
+        assert!((tiny.room - 0.1).abs() < 1e-9 && (tiny.target - 0.1).abs() < 1e-9);
+        let zero = slot(3.0, 3.0, 3.0, 3.0, &NATURAL);
+        assert!((zero.room - MIN_HARD_ROOM).abs() < 1e-9 && (zero.target - MIN_HARD_ROOM).abs() < 1e-9);
+    }
+
+    #[test]
+    fn natural_fit_enforces_hard_room_on_tiny_gap_without_pushing_neighbor() {
+        // room=0.12 < MIN_SLOT (0.3), raw=0.36 -> emergency speedup 3.0x to fit exactly inside room.
+        match plan_natural_fit(0.36, 0.12, 0.12, 1.30, 0.85, false, false) {
+            NaturalFitAction::Atempo { factor, emergency } => {
+                assert!((factor - 3.0).abs() < 1e-9, "factor={factor}");
+                assert!(emergency);
+            }
+            other => panic!("expected emergency Atempo, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tts_speed_differs_between_text_units_and_alphanumeric_count() {
+        let phrase = "Привет, как у тебя дела сегодня?";
+        let units = text_units(phrase);
+        let alnum = phrase.chars().filter(|c| c.is_alphanumeric()).count();
+        assert!(units > alnum);
+        let s_units = tts_speed(units, 2.4, table_cps("ru"), TimingMode::Natural);
+        let s_alnum = tts_speed(alnum, 2.4, table_cps("ru"), TimingMode::Natural);
+        assert!(s_units > s_alnum, "text_units ({s_units}) must not under-bias speed vs alnum ({s_alnum})");
     }
 
     #[test]

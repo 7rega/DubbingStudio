@@ -581,8 +581,10 @@ struct AnchorCandidate {
 
 /// Отбор чистых кандидатов в `[min_dur, max_dur]` в один проход (без обрыва на 4.0 с)
 /// с балансировкой по спикерам и наличием как компактных (`< 4.5` с), так и длинных (`>= 4.5` с) якорей.
+/// Проверка оверлапов ведётся по полному списку `all_segs` (включая `hidden` и непереведённые реплики).
 fn select_anchor_candidates(
     segs: &[(usize, &Segment)],
+    all_segs: &[Segment],
     min_dur: f64,
     max_dur: f64,
     limit: usize,
@@ -597,10 +599,12 @@ fn select_anchor_candidates(
         if cps < 6.0 {
             continue;
         }
-        let spk = s.speaker.as_deref().unwrap_or("0");
-        let overlapped = segs.iter().any(|(_, o)| {
-            let ospk = o.speaker.as_deref().unwrap_or("0");
-            ospk != spk && o.start < we && o.end > ws
+        let spk = crate::ref_builder::normalize_speaker_key(s.speaker.as_deref());
+        let overlapped = all_segs.iter().any(|o| {
+            o.id != s.id
+                && crate::ref_builder::normalize_speaker_key(o.speaker.as_deref()) != spk
+                && o.start < we
+                && o.end > ws
         });
         if overlapped {
             continue;
@@ -612,7 +616,7 @@ fn select_anchor_candidates(
             ws,
             we,
             ref_text: txt,
-            speaker: spk.to_string(),
+            speaker: spk,
             score: cps_score * dur_score,
         });
     }
@@ -692,8 +696,10 @@ pub struct DramaAnchorPool {
 
 impl DramaAnchorPool {
     /// Собрать пул чистых длинных фрагментов (`3.0–7.0` с) из оригинального вокала `vocals`.
+    /// `all_segs` — полный список `proj.segments` для проверки оверлапов (включая `hidden` и пустые `tgt_text`).
     pub fn build(
         segs: &[(usize, &Segment)],
+        all_segs: &[Segment],
         vocals: &Path,
         wd: &Path,
         smart_ref_on: bool,
@@ -704,7 +710,7 @@ impl DramaAnchorPool {
             return pool;
         }
 
-        let cands = select_anchor_candidates(segs, ANCHOR_MIN_SECS, ANCHOR_MAX_SECS, ANCHOR_POOL_LIMIT);
+        let cands = select_anchor_candidates(segs, all_segs, ANCHOR_MIN_SECS, ANCHOR_MAX_SECS, ANCHOR_POOL_LIMIT);
 
         for c in cands {
             let wav_path = wd.join(format!("drama_anchor_{}.wav", c.fi));
@@ -1150,11 +1156,39 @@ mod tests {
             },
         ];
         let seg_refs: Vec<(usize, &Segment)> = segs_owned.iter().enumerate().collect();
-        let cands = select_anchor_candidates(&seg_refs, ANCHOR_MIN_SECS, ANCHOR_MAX_SECS, 10);
+        let cands = select_anchor_candidates(&seg_refs, &segs_owned, ANCHOR_MIN_SECS, ANCHOR_MAX_SECS, 10);
         let fis: Vec<usize> = cands.iter().map(|c| c.fi).collect();
         assert!(fis.contains(&0));
         assert!(fis.contains(&1), "3.7s line from speaker 3 must not be skipped");
         assert!(fis.contains(&2), "3.3s compact line must also enter pool");
+    }
+
+    #[test]
+    fn test_select_anchor_candidates_rejects_overlap_with_untranslated_other_speaker() {
+        let segs_owned = vec![
+            Segment {
+                id: "s0".into(),
+                start: 0.0,
+                end: 4.5,
+                speaker: Some("Alice".into()),
+                src_text: "This is a clean looking line in the filtered subset only.".into(),
+                tgt_text: "Переведённая реплика".into(),
+                ..Default::default()
+            },
+            Segment {
+                id: "s1_untranslated".into(),
+                start: 2.0,
+                end: 3.5,
+                speaker: Some("bob".into()),
+                src_text: "Background overlap without translation".into(),
+                tgt_text: String::new(),
+                ..Default::default()
+            },
+        ];
+        // Active list contains only s0, but all_segs includes s1_untranslated.
+        let active_refs: Vec<(usize, &Segment)> = vec![(0, &segs_owned[0])];
+        let cands = select_anchor_candidates(&active_refs, &segs_owned, ANCHOR_MIN_SECS, ANCHOR_MAX_SECS, 10);
+        assert!(cands.is_empty(), "anchor overlapping untranslated speaker must be rejected");
     }
 
     #[test]

@@ -833,11 +833,12 @@
       "strict": "严格同步",
       "free": "不加速",
       "recommended": "推荐",
-      "naturalHint": "推荐：以原句时长为目标；容差（±5%）内不改动，句尾空隙只作余量。加速上限 1.25×（短句 1.30×），减速下限 0.85×。",
+      "naturalHint": "推荐：以原句时长为目标；容差（±5%）内不改动，句尾空隙只作余量。常规加速上限 1.25×（短句 1.30×），减速下限 0.85×；若仍超出到下一句的可用空隙，将启用超上限紧急加速（显示警告图标），以确保绝不推移相邻台词。",
       "strictHint": "严格对齐字幕边界：允许 atempo 最高加速至 4.0×（密集台词可能偏快）。",
       "freeHint": "100% 纯净 TTS 输出：不做语速调节、不压缩停顿、不做 atempo 变速（密集对话可能出现顺延偏移）。",
-      "engineNote": "原生 TTS 语速仅用于 Higgs server；Drama 3 仅应用时间窗与 atempo 策略。"
+      "engineNote": "原生 TTS 语速仅用于 Higgs server；Drama 3 仅应用时间窗与 atempo 策略。切换模式、Emo-Ref 或智能切分不会自动清除已生成缓存。"
     },
+    "fitEmergencyTip": "{{reason}} — 建议精简该句文本",
     "emoRefTitle": "场景情感参考 (Emo-Ref)",
     "emoRefDesc": "还原原视频场景的语调、情感与表达方式",
     "emoRefCleanTitle": "智能 Emo-Ref (Smart Word-Trim)",

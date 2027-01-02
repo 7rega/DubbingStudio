@@ -868,11 +868,16 @@
       "strict": "Strict sync",
       "free": "No speedup",
       "recommended": "rec.",
-      "naturalHint": "Recommended: targets the line's own duration; lines within tolerance (±5%) are left untouched and trailing pauses are only headroom. Speedup up to 1.25× (1.30× for short lines), slowdown down to 0.85×.",
+      "naturalHint": "Recommended: targets the line's own duration; lines within tolerance (±5%) are left untouched and trailing pauses are only headroom. Standard speedup up to 1.25× (1.30× for short lines), slowdown down to 0.85×; if a line still exceeds the gap before the next line, emergency speedup above the cap is applied (marked with a warning badge) to avoid shifting neighbors.",
       "strictHint": "Exact subtitle bounds: allows atempo speedup up to 4.0× to lock timing strictly (dense lines may sound fast).",
       "freeHint": "100% pure TTS output: no speed adaptation, no pause compression, and no atempo stretching (lines may shift on dense dialogue).",
-      "engineNote": "Native TTS speed applies to Higgs server; on Drama 3 only the slot and atempo policy apply."
+      "engineNote": "Native TTS speed applies to Higgs server; on Drama 3 only the slot and atempo policy apply. Changing timing mode, Emo-Ref, or smart ref trim does not clear existing cached dub audio automatically.",
+      "staleCacheWarn": "Cached audio in the current project was generated with older settings ({{keys}}). Cache was not cleared automatically — mark lines for re-synthesis manually if needed.",
+      "staleCacheResynthBtn": "Mark all for re-synthesis",
+      "staleCacheConfirm": "Mark all lines in this project ({{count}}) for re-synthesis using the current settings? Cached audio will be regenerated on the next dub or export run.",
+      "staleCacheDone": "All lines are marked for re-synthesis — run dubbing or export to apply the new settings."
     },
+    "fitEmergencyTip": "{{reason}} — consider shortening the text",
     "emoRefTitle": "Scene Emotion Reference (Emo-Ref)",
     "emoRefDesc": "Transfers tone, emotions and delivery from original video",
     "emoRefCleanTitle": "Smart Emo-Ref (Smart Word-Trim)",

@@ -188,6 +188,36 @@ pub(crate) fn checkpoint_fit_emergency(dir: &Path, seg_id: &str, warn: Option<&s
     }
 }
 
+/// Атомарно зафиксировать снимок настроек синтеза в `project.meta.extra["last_synth_settings"]`.
+/// Не сбрасывает `seg.ckpt` / `seg.dirty` — используется UI для предупреждения об устаревшем кэше.
+pub(crate) fn checkpoint_last_synth_settings(dir: &Path, snapshot: &Value) {
+    let Ok(_guard) = crate::PROJECT_WRITE_LOCK.lock() else { return; };
+    let proj_path = dir.join("project.json");
+    let Ok(text) = std::fs::read_to_string(&proj_path) else { return; };
+    let Ok(mut cur) = dub_core::Project::from_json(&text) else { return; };
+    if cur.meta.extra.get("last_synth_settings") == Some(snapshot) {
+        return;
+    }
+    cur.meta.extra.insert("last_synth_settings".to_string(), snapshot.clone());
+    let _ = crate::save_project_unlocked(dir, &cur);
+}
+
+/// Задержка вступления диктора в режиме закадра (UN Lead-in «Золотая секунда»).
+pub(crate) fn calc_vo_lead_in(voiceover: bool, vo_lead_in: bool, seg_start: f64, seg_end: f64) -> f64 {
+    if voiceover && vo_lead_in {
+        let slot_len = (seg_end - seg_start).max(0.1);
+        if slot_len >= 1.5 {
+            0.60
+        } else if slot_len >= 0.8 {
+            0.30
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
+
 /// Детерминированный 64-битный FNV-1a хэш для ASCII-безопасных имён кэш-файлов на Windows.
 fn fnv1a_hex(s: &str) -> String {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -1179,7 +1209,7 @@ fn sync_words_text_until(s: &dub_core::Segment, trim_end: f64) -> Option<String>
         .filter(|w| {
             w.get("end")
                 .and_then(|v| v.as_f64())
-                .map_or(false, |end_t| end_t <= trim_end + 0.10)
+                .map_or(false, |end_t| end_t <= trim_end + 0.03)
         })
         .filter_map(|w| w.get("word").and_then(|v| v.as_str()))
         .map(str::trim)
@@ -1382,9 +1412,13 @@ pub fn smart_word_bounds(
     }
 
     // Проверяем, не перекрывается ли УЖЕ начальный диапазон с другим спикером
+    // (с нормализацией ключа спикера; `segs` обязан содержать полный список `proj.segments`).
+    let norm_key = crate::ref_builder::normalize_speaker_key(Some(key));
     let initial_conflict = segs.iter().any(|(_, o)| {
-        let ospk = o.speaker.as_deref().unwrap_or("0");
-        ospk != key && o.start < we && o.end > ws
+        o.id != s.id
+            && crate::ref_builder::normalize_speaker_key(o.speaker.as_deref()) != norm_key
+            && o.start < we
+            && o.end > ws
     });
     if initial_conflict {
         return None;
@@ -1944,7 +1978,8 @@ fn build_dub(
                 let out = wd.join(format!("ref_cast_{i}.wav"));
                 let sig = pack_source_sig(src);
                 let trimmed = if smart_ref_on {
-                    media::trim_smart_ref_sr(src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
+                    let ref_cfg = crate::ref_builder::RefPlanConfig::from_ref_secs(paths.ref_secs);
+                    media::trim_smart_ref_sr_with_min(src, &out, 0.0, paths.ref_secs, ref_cfg.ideal_lo, ref_sr).is_ok()
                 } else {
                     media::trim(src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                 };
@@ -1984,7 +2019,8 @@ fn build_dub(
                     // реф КАПИТСЯ до paths.ref_secs (дефолт 12с; на слабой RAM юзер уменьшает в настройках —
                     // длинный реф раздувает prefill-граф Higgs -> OOM на 32ГБ).
                     let trimmed = if smart_ref_on {
-                        media::trim_smart_ref_sr(&src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
+                        let ref_cfg = crate::ref_builder::RefPlanConfig::from_ref_secs(paths.ref_secs);
+                        media::trim_smart_ref_sr_with_min(&src, &out, 0.0, paths.ref_secs, ref_cfg.ideal_lo, ref_sr).is_ok()
                     } else {
                         media::trim(&src, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                     };
@@ -2016,23 +2052,16 @@ fn build_dub(
         std::collections::BTreeMap::new()
     };
     let use_pack = !pack_refs.is_empty();
-    let sel = crate::models::load_selection(&paths.models_root);
-    let emo_ref_on = sel
-        .get("emo_ref_on")
-        .and_then(|v| v.as_str())
-        .map(|v| v != "0")
-        .unwrap_or(true);
-    let emo_ref_clean = emo_ref_on
-        && sel
-            .get("emo_ref_clean")
-            .and_then(|v| v.as_str())
-            .map(|v| v == "1")
-            .unwrap_or(false);
+    let emo_ref_on = crate::models::emo_ref_enabled(&paths.models_root);
+    let emo_ref_clean = emo_ref_on && crate::models::emo_ref_clean_enabled(&paths.models_root);
     let emo_ref_composite_on = is_drama3
         && emo_ref_on
         && !use_pack
         && crate::models::emo_ref_composite_enabled(&paths.models_root);
     let emo_enabled = emo_ref_on;
+    // Полный список сегментов проекта (включая hidden и пустые tgt_text) — нужен для честной
+    // проверки оверлапов в vocals_ref, т.к. голос скрытых/непереведённых реплик остаётся в дорожке.
+    let all_segs_refs: Vec<(usize, &dub_core::Segment)> = proj.segments.iter().enumerate().collect();
     // ref_texts: расшифровка реф-клипа НА СПИКЕРА (Higgs клонирует качественнее с ref_text).
     // Определяем сегменты, которым РЕАЛЬНО требуется клон-референс из оригинального вокала:
     let segs_needing_vocal_clone: Vec<(usize, &dub_core::Segment)> = segs
@@ -2198,13 +2227,13 @@ fn build_dub(
         if use_pack && !clone_slot_spks.contains(key) {
             return None; // пак — фикс-голос юзера, эмоцию источника не переносим; клон-слоты — можно
         }
-        if !seg_is_clean(s, key, &segs) {
+        if !seg_is_clean(s, key, &all_segs_refs) {
             return None; // оверлап чужого спикера -> не чистый эмоц-реф
         }
         let cap = paths.ref_secs.min(REF_IDEAL_HI).max(1.0);
 
         let (raw_start, raw_end, ref_text) = if emo_ref_clean {
-            if let Some((ws, we, txt)) = smart_word_bounds(s, cap, &segs, key) {
+            if let Some((ws, we, txt)) = smart_word_bounds(s, cap, &all_segs_refs, key) {
                 let orig_dur = (s.end - s.start).max(0.0);
                 let new_dur = we - ws;
                 if new_dur > orig_dur + 0.02 {
@@ -2340,19 +2369,10 @@ fn build_dub(
     let mut fit_total = 0usize;
     let mut fit_over_cap = 0usize;
     // Единое чтение настроек укладки и темпа перед циклом (не перечитываем active.json на каждом сегменте).
-    let loop_sel = crate::models::load_selection(&paths.models_root);
     // Multi-take: генерировать 3 дубля и выбирать лучший по близости к target-длительности.
-    let multitake_on = loop_sel
-        .get("multitake")
-        .and_then(|v| v.as_str())
-        .map(|v| v == "1")
-        .unwrap_or(false);
+    let multitake_on = crate::models::multitake_enabled(&paths.models_root);
     // Pause Squeeze: умное сжатие межсловных пауз перед ускорением для сохранения естественного тембра.
-    let pause_squeeze_on = loop_sel
-        .get("pause_squeeze_on")
-        .and_then(|v| v.as_str())
-        .map(|v| v != "0")
-        .unwrap_or(true);
+    let pause_squeeze_on = crate::models::pause_squeeze_enabled(&paths.models_root);
     // Единая политика подгонки хронометража и темпа (natural / strict / free).
     let timing_mode = crate::models::timing_mode(&paths.models_root);
     let fit_rules = dub_core::fit::FitRules {
@@ -2363,17 +2383,18 @@ fn build_dub(
     let fit_passthrough = timing_mode == dub_core::fit::TimingMode::Free;
     let is_natural = timing_mode == dub_core::fit::TimingMode::Natural;
     let effective_pause_squeeze = pause_squeeze_on && !fit_passthrough;
+    let active_synth_total = segs
+        .iter()
+        .filter(|(_, s)| !seg_keep(s) && !s.tgt_text.trim().is_empty())
+        .count();
+    let synth_settings_snap = crate::models::synth_settings_snapshot(&paths.models_root, &paths.tts_engine);
     emit(progress, "mix", match timing_mode {
-        dub_core::fit::TimingMode::Natural => "подгонка хронометража: Естественный (цель — длительность реплики; в допуске не трогаем; хвост — только запас)",
-        dub_core::fit::TimingMode::Strict => "подгонка хронометража: Строгий синхрон (границы реплики, ускорение до x4.0)",
+        dub_core::fit::TimingMode::Natural => "подгонка хронометража: Естественный (цель — длительность реплики; в допуске не трогаем; хвост — только запас; экстренно до соседа)",
+        dub_core::fit::TimingMode::Strict => "подгонка хронометража: Строгий синхрон (конец реплики от фактического старта, ускорение до x4.0)",
         dub_core::fit::TimingMode::Free => "подгонка хронометража: Без ускорения (100% чистый выход TTS)",
     });
     // UN Voice-Over Lead-in: вступление диктора с задержкой 0.6с после оригинала (правило «Золотой секунды»).
-    let vo_lead_in = loop_sel
-        .get("vo_lead_in")
-        .and_then(|v| v.as_str())
-        .map(|v| v != "0")
-        .unwrap_or(true);
+    let vo_lead_in = crate::models::vo_lead_in_enabled(&paths.models_root);
     if voiceover && vo_lead_in {
         emit(progress, "mix", "закадр: UN Lead-in активен (оригинал звучит первым +0.6с)");
     }
@@ -2496,6 +2517,7 @@ fn build_dub(
         if let Some(ref mut vqc) = voice_qc {
             let pool = crate::voice_qc::DramaAnchorPool::build(
                 &segs,
+                &proj.segments,
                 &vocals_ref,
                 wd,
                 smart_ref_on,
@@ -2561,6 +2583,12 @@ fn build_dub(
         }
         let tgt = s.tgt_text.trim();
         let tgt_chars = count_speech_chars(tgt);
+        // Предварительный расчёт UN Voice-Over Lead-in и ожидаемой длительности до синтеза,
+        // чтобы нативный `tts_speed` (и multi-take) учитывали реальное оставшееся окно и `text_units`.
+        let lead_in = calc_vo_lead_in(voiceover, vo_lead_in, s.start, s.end);
+        let expected_dur = (s.end - (s.start + lead_in)).max(dub_core::fit::MIN_SLOT);
+        let fit_units = dub_core::fit::text_units(&strip_higgs_tags(tgt));
+        let rate_ratio = dub_core::fit::tts_speed(fit_units, expected_dur, fit_cps, timing_mode);
 
         // Референс голоса для сегмента: custom_ref (голос из пака или донор) -> emo_ref -> identity-реф
         let custom_ref: Option<(PathBuf, Option<String>)> = if let Some(v) = s.voice.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
@@ -2616,7 +2644,8 @@ fn build_dub(
                         // Фраза-донор ещё не озвучена на русском: фоллбэк на вокал оригинала
                         let end = ds.end.min(ds.start + cap);
                         let trim_ok = if smart_ref_on && (ds.end - ds.start > cap + 0.1) {
-                            media::trim_smart_ref_sr(&vocals_ref, &out, ds.start, cap, ref_sr).is_ok()
+                            let ref_cfg = crate::ref_builder::RefPlanConfig::from_ref_secs(cap);
+                            media::trim_smart_ref_sr_with_min(&vocals_ref, &out, ds.start, cap, ref_cfg.ideal_lo, ref_sr).is_ok()
                         } else {
                             media::trim(&vocals_ref, &out, ds.start, end.max(ds.start + 0.05), ref_sr).is_ok()
                         };
@@ -2682,7 +2711,8 @@ fn build_dub(
                         let in_p = if temp_in.is_file() { &temp_in } else { &vf };
                         let src_dur = media::duration(in_p).unwrap_or(0.0);
                         let trim_ok = if smart_ref_on {
-                            media::trim_smart_ref_sr(in_p, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
+                            let ref_cfg = crate::ref_builder::RefPlanConfig::from_ref_secs(paths.ref_secs);
+                            media::trim_smart_ref_sr_with_min(in_p, &out, 0.0, paths.ref_secs, ref_cfg.ideal_lo, ref_sr).is_ok()
                         } else {
                             media::trim(in_p, &out, 0.0, paths.ref_secs, ref_sr).is_ok()
                         };
@@ -2837,11 +2867,7 @@ fn build_dub(
             } else {
                 alt_refs.get(&spk_key).cloned()
             };
-            let expected_dur = (s.end - s.start).max(0.6);
-
-            // Динамическая адаптация темпа по реальному языковому темпу (`table_cps`):
-            // в режиме `Free` всегда 1.0 (100% чистый выход TTS).
-            let rate_ratio = dub_core::fit::tts_speed(tgt_chars, expected_dur, fit_cps, timing_mode);
+            // `expected_dur` и `rate_ratio` вычислены выше с учётом `vo_lead_in` и `text_units`.
             let base_temp = if let Some(ct) = custom_temp {
                 // Если фраза сохранила высокую температуру от audio.cpp (>0.50), для DLL мягко откатываем к безопасному 0.20
                 let ct_eff = if ct > 0.50 { 0.20 } else { ct };
@@ -2976,19 +3002,7 @@ fn build_dub(
         }
         // слот: от текущего onset до старта СЛЕДУЮЩЕГО сегмента ПО ИНДЕКСУ (fi+1) полного списка /
         // конца видео (питон nxt = segs[i+1].start if i+1<len else total).
-        // UN Voice-Over Lead-in: вступление диктора после оригинала (0.6с для длинных фраз, 0.3с для средних)
-        let lead_in = if voiceover && vo_lead_in {
-            let slot_len = (s.end - s.start).max(0.1);
-            if slot_len >= 1.5 {
-                0.60
-            } else if slot_len >= 0.8 {
-                0.30
-            } else {
-                0.0
-            }
-        } else {
-            0.0
-        };
+        // `lead_in` (UN Voice-Over Lead-in) посчитан до синтеза.
         let lane = slot_plan[si].lane;
         let onset = s.start + lead_in;
         // Natural: старт фразы фиксирован по оригинальному таймингу — соседние фразы не сдвигаются.
@@ -3039,7 +3053,6 @@ fn build_dub(
                 // Multi-take обязан наследовать индивидуальный голос/донор сегмента (ref_wav / ref_text)
                 let ref_wav_mt = ref_wav.clone();
                 let ref_text_mt = ref_text.clone();
-                let expected_dur = (s.end - s.start).max(0.6);
                 let tok_part_mt = tok_json(expected_dur);
                 let mt_chunks: Vec<String> = if is_drama3 {
                     let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
@@ -3075,7 +3088,16 @@ fn build_dub(
                     let vc_to = Duration::from_secs((((s.end - s.start) * 8.0).ceil() as u64).max(min_timeout_secs));
                     let (samples, sr) = if let Some(ref srv_arc) = audiocpp_srv {
                         let srv = srv_arc.lock().unwrap();
-                        let speed = if fit_passthrough { None } else if take_i == 1 { Some(1.05) } else { Some(0.95) };
+                        let speed = if fit_passthrough {
+                            None
+                        } else {
+                            let (sp_min, sp_max) = match timing_mode {
+                                dub_core::fit::TimingMode::Strict => (dub_core::fit::STRICT_SPEED_MIN, dub_core::fit::STRICT_SPEED_MAX),
+                                _ => (dub_core::fit::NATURAL_SPEED_MIN, dub_core::fit::NATURAL_SPEED_MAX),
+                            };
+                            let mul = if take_i == 1 { 1.05 } else { 0.95 };
+                            Some((rate_ratio * mul).clamp(sp_min, sp_max) as f32)
+                        };
                         let vr = if ref_wav_mt.is_file() { Some(ref_wav_mt.as_path()) } else { None };
                         let model_id = "higgs_audio_tts";
                         let prompt = active_tts_prompt(&paths.tts_engine, &proj.audio);
@@ -3188,26 +3210,7 @@ fn build_dub(
         let raw_dur = media::duration(&raw).unwrap_or(0.0);
         let needed = dub_core::fit::needed(raw_dur, target_slot);
         let eff_cap = dub_core::fit::eff_cap(slot_info.cap, needed, drift, &fit_rules);
-        // Телеметрия укладки (#107): honest check against the active mode's ceiling.
-        if raw_dur > 0.0 {
-            fit_total += 1;
-            if dub_core::fit::over(needed, eff_cap) {
-                fit_over_cap += 1;
-                match timing_mode {
-                    dub_core::fit::TimingMode::Natural => emit(progress, "mix", &format!(
-                        "сегмент {fi}: не влезло в лимит x{eff_cap:.2} (нужно x{needed:.2}, длительность реплики {target_slot:.2}с, хвост {room_limit:.2}с) — рекомендуется сократить текст"
-                    )),
-                    dub_core::fit::TimingMode::Strict => emit(progress, "mix", &format!(
-                        "сегмент {fi}: нужно растянуть x{needed:.2} (слот {target_slot:.2}с), кап x{eff_cap:.2} — текст быстрее нормы"
-                    )),
-                    dub_core::fit::TimingMode::Free => emit(progress, "mix", &format!(
-                        "сегмент {fi}: без ускорения (длиннее слота на {:.2}с) — возможен сдвиг",
-                        (raw_dur - target_slot).max(0.0)
-                    )),
-                }
-            }
-        }
-        let (fit, d, fit_emergency) = fit_to_slot(
+        let fit_out = fit_to_slot(
             &raw,
             target_slot,
             room_limit,
@@ -3217,10 +3220,48 @@ fn build_dub(
             fit_passthrough,
             timing_mode,
         )?;
+        let fit = fit_out.path;
+        let d = fit_out.dur;
+        let fit_emergency = fit_out.emergency;
+        // Честная телеметрия укладки (#107) — ПОСЛЕ сжатия пауз и с учётом реальной границы room.
+        if raw_dur > 0.0 {
+            fit_total += 1;
+            match timing_mode {
+                dub_core::fit::TimingMode::Natural => {
+                    if fit_emergency || d > room_limit + 0.02 {
+                        fit_over_cap += 1;
+                    } else if dub_core::fit::over(fit_out.needed_after_squeeze, eff_cap) {
+                        emit(progress, "mix", &format!(
+                            "сегмент {fi}: выше x{eff_cap:.2} (нужно x{:.2}), но уместилось в свободный хвост ({d:.2}с ≤ {room_limit:.2}с)",
+                            fit_out.needed_after_squeeze
+                        ));
+                    }
+                }
+                dub_core::fit::TimingMode::Strict => {
+                    if dub_core::fit::over(fit_out.needed_after_squeeze, eff_cap) {
+                        fit_over_cap += 1;
+                        emit(progress, "mix", &format!(
+                            "сегмент {fi}: нужно растянуть x{:.2} (слот {target_slot:.2}с), кап x{eff_cap:.2} — текст быстрее нормы",
+                            fit_out.needed_after_squeeze
+                        ));
+                    }
+                }
+                dub_core::fit::TimingMode::Free => {
+                    if d > room_limit + 1e-3 {
+                        fit_over_cap += 1;
+                        emit(progress, "mix", &format!(
+                            "сегмент {fi}: без ускорения (длиннее слота на {:.2}с) — возможен сдвиг",
+                            (d - room_limit).max(0.0)
+                        ));
+                    }
+                }
+            }
+        }
         if is_natural {
             if fit_emergency {
                 let msg = format!(
-                    "экстренное ускорение до границы окна ({d:.2}с) — фраза не влезла в лимит x{eff_cap:.2}; соседние фразы не сдвигаются"
+                    "экстренное ускорение x{:.2} до границы окна ({d:.2}с) — фраза не влезла в лимит x{eff_cap:.2}; соседние фразы не сдвигаются",
+                    fit_out.applied_factor
                 );
                 eprintln!("[fit] сегмент {fi}: {msg}");
                 emit(progress, "mix", &format!("⚠ сегмент {fi}: {msg}"));
@@ -3254,6 +3295,14 @@ fn build_dub(
                 ref_text: ref_text.clone(),
             });
         }
+    }
+    // Сохраняем снимок настроек синтеза только после полного прохода (или если снимка ещё не было),
+    // чтобы точечный ресинтез одной фразы не скрывал предупреждение об устаревшем кэше остальных.
+    if synth_counter > 0
+        && !engine_dead
+        && (dirty_total == active_synth_total || proj.meta.extra.get("last_synth_settings").is_none())
+    {
+        checkpoint_last_synth_settings(wd, &synth_settings_snap);
     }
     // Итоговая доля сегментов выше капа текущего режима (#107).
     if fit_total > 0 {
@@ -3565,7 +3614,7 @@ fn build_dub(
                             break;
                         }
                         // пере-fit в ту же цель/границу с тем же eff_cap, что в основном проходе.
-                        if let Ok((nf, nd, emergency_fit)) = fit_to_slot(
+                        if let Ok(fit_out) = fit_to_slot(
                             raw,
                             qc_target,
                             qc_room,
@@ -3575,15 +3624,20 @@ fn build_dub(
                             fit_passthrough,
                             timing_mode,
                         ) {
-                            placed[pidx].1 = nf;
+                            let nd = fit_out.dur;
+                            let emergency_fit = fit_out.emergency;
+                            placed[pidx].1 = fit_out.path;
                             placed[pidx].2 = nd;
                             if is_natural && emergency_fit {
                                 let msg = format!(
-                                    "экстренное ускорение после QC-пересинтеза ({nd:.2}с) — фраза не влезла в лимит x{qc_cap:.2}; соседние фразы не сдвигаются"
+                                    "экстренное ускорение x{:.2} после QC-пересинтеза ({nd:.2}с) — фраза не влезла в лимит x{qc_cap:.2}; соседние фразы не сдвигаются",
+                                    fit_out.applied_factor
                                 );
                                 eprintln!("[fit] сегмент {fi}: {msg}");
                                 emit(progress, "mix", &format!("⚠ сегмент {fi}: {msg}"));
                                 checkpoint_fit_emergency(wd, &s.id, Some(&msg));
+                            } else if is_natural && s.extra.get("fit_emergency").is_some() {
+                                checkpoint_fit_emergency(wd, &s.id, None);
                             }
                             fixed = true;
                             emit(progress, "tts", &format!("QC: фраза #{} пересинтезирована (попытка {})", fi + 1, k + 1));
@@ -3970,11 +4024,15 @@ const REF_IDEAL_HI: f64 = 12.0;
 
 /// Реплика спикера «чистая», если НЕ перекрывается по времени репликой ДРУГОГО спикера (BORROWINGS #2
 /// `_adjacent_to_other_speaker`): пересечение = захват чужого голоса в реф -> грязный тембр/эмоция.
-/// Реплики того же спикера не считаются загрязнением. `all` — весь транскрипт (индекс+сегмент).
+/// Реплики того же спикера не считаются загрязнением. `all` — полный транскрипт (`proj.segments`,
+/// включая скрытые и непереведённые реплики).
 fn seg_is_clean(s: &dub_core::Segment, spk: &str, all: &[(usize, &dub_core::Segment)]) -> bool {
+    let norm_spk = crate::ref_builder::normalize_speaker_key(Some(spk));
     !all.iter().any(|(_, o)| {
-        let ospk = o.speaker.clone().unwrap_or_else(|| "0".into());
-        ospk != spk && o.start < s.end && o.end > s.start
+        o.id != s.id
+            && crate::ref_builder::normalize_speaker_key(o.speaker.as_deref()) != norm_spk
+            && o.start < s.end
+            && o.end > s.start
     })
 }
 
@@ -3998,11 +4056,20 @@ fn build_speech_blocks(spans: &[(f64, f64)]) -> Vec<media::SpeechBlock> {
     blocks
 }
 
+/// Результат подгонки одной фразы под слот (`fit_to_slot`).
+struct FitOutcome {
+    path: PathBuf,
+    dur: f64,
+    emergency: bool,
+    needed_after_squeeze: f64,
+    applied_factor: f64,
+}
+
 /// Ускорить или замедлить дубль под target_dur. factor>1 ускоряет (укорачивает); <1 замедляет
 /// (растягивает). Для Strict/Free сохранена прежняя логика (замедление ограничено 0.85, допуск
 /// 0.98..1.02). Для Natural используется `fit_to_slot_natural`: свободный хвост room не растягивает
 /// фразу, а служит жёсткой границей; экстренное ускорение выше cap допускается только чтобы не выйти
-/// за room и не сдвинуть соседа. Возвращает путь, фактическую длительность и флаг экстренной подгонки.
+/// за room и не сдвинуть соседа.
 fn fit_to_slot(
     seg_wav: &Path,
     target_dur: f64,
@@ -4012,16 +4079,24 @@ fn fit_to_slot(
     pause_squeeze: bool,
     passthrough: bool,
     timing_mode: dub_core::fit::TimingMode,
-) -> Result<(PathBuf, f64, bool), String> {
+) -> Result<FitOutcome, String> {
     if timing_mode == dub_core::fit::TimingMode::Natural {
         return fit_to_slot_natural(seg_wav, target_dur, room_limit, work_path, cap, pause_squeeze);
     }
     let actual = media::duration(seg_wav)?;
     if passthrough || target_dur <= 0.05 || actual <= 0.05 {
-        if std::fs::copy(seg_wav, work_path).is_ok() {
-            return Ok((work_path.to_path_buf(), actual.max(0.0), false));
-        }
-        return Ok((seg_wav.to_path_buf(), actual.max(0.0), false));
+        let out_path = if std::fs::copy(seg_wav, work_path).is_ok() {
+            work_path.to_path_buf()
+        } else {
+            seg_wav.to_path_buf()
+        };
+        return Ok(FitOutcome {
+            path: out_path,
+            dur: actual.max(0.0),
+            emergency: false,
+            needed_after_squeeze: dub_core::fit::needed(actual, target_dur),
+            applied_factor: 1.0,
+        });
     }
     const MIN_SLOW: f64 = 0.85;
 
@@ -4037,27 +4112,47 @@ fn fit_to_slot(
         (seg_wav.to_path_buf(), actual)
     };
 
-    let mut factor = actual_dur / target_dur;
-    factor = factor.min(cap).max(MIN_SLOW);
+    let raw_factor = actual_dur / target_dur;
+    let factor = raw_factor.min(cap).max(MIN_SLOW);
     if (0.98..=1.02).contains(&factor) {
         if cur_wav.as_path() != seg_wav {
             // Если паузы сжаты и этого хватило, сохраняем результат в work_path
             let _ = std::fs::copy(&cur_wav, work_path);
             let _ = std::fs::remove_file(&cur_wav);
-            return Ok((work_path.to_path_buf(), actual_dur, false));
+            return Ok(FitOutcome {
+                path: work_path.to_path_buf(),
+                dur: actual_dur,
+                emergency: false,
+                needed_after_squeeze: raw_factor,
+                applied_factor: 1.0,
+            });
         }
         // Сохраняем результат в work_path, чтобы seg_{sid}_fit.wav ВСЕГДА был актуален и перезаписан
-        if std::fs::copy(seg_wav, work_path).is_ok() {
-            return Ok((work_path.to_path_buf(), actual, false));
-        }
-        return Ok((seg_wav.to_path_buf(), actual, false));
+        let out_path = if std::fs::copy(seg_wav, work_path).is_ok() {
+            work_path.to_path_buf()
+        } else {
+            seg_wav.to_path_buf()
+        };
+        return Ok(FitOutcome {
+            path: out_path,
+            dur: actual,
+            emergency: false,
+            needed_after_squeeze: raw_factor,
+            applied_factor: 1.0,
+        });
     }
     media::time_stretch(&cur_wav, work_path, factor)?;
     if cur_wav.as_path() != seg_wav {
         let _ = std::fs::remove_file(&cur_wav);
     }
     let d = media::duration(work_path).unwrap_or(actual_dur / factor);
-    Ok((work_path.to_path_buf(), d, false))
+    Ok(FitOutcome {
+        path: work_path.to_path_buf(),
+        dur: d,
+        emergency: false,
+        needed_after_squeeze: raw_factor,
+        applied_factor: factor,
+    })
 }
 
 /// Natural: подгонка к длительности реплики в пределах допуска, с жёсткой границей room.
@@ -4070,16 +4165,24 @@ fn fit_to_slot_natural(
     work_path: &Path,
     cap: f64,
     pause_squeeze: bool,
-) -> Result<(PathBuf, f64, bool), String> {
-    use dub_core::fit::{plan_natural_fit, NaturalFitAction, NATURAL_MAX_SLOW};
+) -> Result<FitOutcome, String> {
+    use dub_core::fit::{plan_natural_fit, NaturalFitAction, MIN_HARD_ROOM, NATURAL_MAX_SLOW};
     let actual = media::duration(seg_wav)?;
-    if target_dur <= 0.05 || actual <= 0.05 {
-        if std::fs::copy(seg_wav, work_path).is_ok() {
-            return Ok((work_path.to_path_buf(), actual.max(0.0), false));
-        }
-        return Ok((seg_wav.to_path_buf(), actual.max(0.0), false));
+    if target_dur <= MIN_HARD_ROOM || actual <= 0.05 {
+        let out_path = if std::fs::copy(seg_wav, work_path).is_ok() {
+            work_path.to_path_buf()
+        } else {
+            seg_wav.to_path_buf()
+        };
+        return Ok(FitOutcome {
+            path: out_path,
+            dur: actual.max(0.0),
+            emergency: false,
+            needed_after_squeeze: 1.0,
+            applied_factor: 1.0,
+        });
     }
-    let room = room_limit.max(dub_core::fit::MIN_SLOT);
+    let room = room_limit.max(MIN_HARD_ROOM);
     let mut cur_wav = seg_wav.to_path_buf();
     let mut actual_dur = actual;
 
@@ -4094,20 +4197,41 @@ fn fit_to_slot_natural(
         }
     }
 
+    let needed_after_squeeze = dub_core::fit::needed(actual_dur, target_dur);
     let action = plan_natural_fit(actual_dur, target_dur, room, cap, NATURAL_MAX_SLOW, false, true);
     match action {
         NaturalFitAction::Untouched => {
             if cur_wav.as_path() != seg_wav {
                 if std::fs::copy(&cur_wav, work_path).is_ok() {
                     let _ = std::fs::remove_file(&cur_wav);
-                    return Ok((work_path.to_path_buf(), actual_dur, false));
+                    return Ok(FitOutcome {
+                        path: work_path.to_path_buf(),
+                        dur: actual_dur,
+                        emergency: false,
+                        needed_after_squeeze,
+                        applied_factor: 1.0,
+                    });
                 }
-                return Ok((cur_wav, actual_dur, false));
+                return Ok(FitOutcome {
+                    path: cur_wav,
+                    dur: actual_dur,
+                    emergency: false,
+                    needed_after_squeeze,
+                    applied_factor: 1.0,
+                });
             }
-            if std::fs::copy(seg_wav, work_path).is_ok() {
-                return Ok((work_path.to_path_buf(), actual_dur, false));
-            }
-            return Ok((seg_wav.to_path_buf(), actual_dur, false));
+            let out_path = if std::fs::copy(seg_wav, work_path).is_ok() {
+                work_path.to_path_buf()
+            } else {
+                seg_wav.to_path_buf()
+            };
+            Ok(FitOutcome {
+                path: out_path,
+                dur: actual_dur,
+                emergency: false,
+                needed_after_squeeze,
+                applied_factor: 1.0,
+            })
         }
         NaturalFitAction::Atempo { factor, emergency } => {
             media::time_stretch(&cur_wav, work_path, factor)?;
@@ -4115,7 +4239,13 @@ fn fit_to_slot_natural(
                 let _ = std::fs::remove_file(&cur_wav);
             }
             let d = media::duration(work_path).unwrap_or(actual_dur / factor);
-            Ok((work_path.to_path_buf(), d, emergency))
+            Ok(FitOutcome {
+                path: work_path.to_path_buf(),
+                dur: d,
+                emergency,
+                needed_after_squeeze,
+                applied_factor: factor,
+            })
         }
         NaturalFitAction::SqueezePauses => {
             // Второй вызов идёт с pause_squeeze=false, сюда попасть не должны.
@@ -5114,6 +5244,46 @@ mod tests {
         let (ws, we, _) = smart_word_bounds(&s0, 10.0, &segs, "0").expect("should expand leftward only");
         assert!(we <= 10.65 + 1e-6, "must not expand into same-speaker neighbor: we={we}");
         assert!(ws < 10.0, "should compensate by expanding left: ws={ws}");
+    }
+
+    #[test]
+    fn test_seg_is_clean_detects_untranslated_overlap_and_normalizes_speaker() {
+        let mut s0 = seg("s0", 1.0, 3.0, "Hello");
+        s0.speaker = Some("Alice".into());
+        let mut s_same_case = seg("s1", 1.5, 2.5, "Same speaker");
+        s_same_case.speaker = Some(" alice ".into());
+        let all_same = vec![(0, &s0), (1, &s_same_case)];
+        assert!(seg_is_clean(&s0, "Alice", &all_same));
+
+        let mut s_other_untranslated = seg("s2", 2.0, 2.8, "Overlap");
+        s_other_untranslated.speaker = Some("Bob".into());
+        s_other_untranslated.tgt_text = String::new();
+        let all_overlap = vec![(0, &s0), (1, &s_other_untranslated)];
+        assert!(!seg_is_clean(&s0, "Alice", &all_overlap));
+    }
+
+    #[test]
+    fn test_sync_words_text_until_tight_30ms_margin() {
+        let mut s = seg("s0", 10.0, 13.0, "one two three");
+        s.extra.insert(
+            "words".into(),
+            serde_json::json!([
+                { "word": "one", "start": 10.0, "end": 10.5 },
+                { "word": "two", "start": 10.6, "end": 11.02 },
+                { "word": "three", "start": 11.05, "end": 11.08 }
+            ]),
+        );
+        // trim_end = 11.00 -> margin 0.03 -> 11.03 includes "two" (11.02) and excludes "three" (11.08)
+        assert_eq!(sync_words_text_until(&s, 11.00).as_deref(), Some("one two"));
+    }
+
+    #[test]
+    fn test_calc_vo_lead_in_thresholds() {
+        assert_eq!(calc_vo_lead_in(false, true, 0.0, 3.0), 0.0);
+        assert_eq!(calc_vo_lead_in(true, false, 0.0, 3.0), 0.0);
+        assert_eq!(calc_vo_lead_in(true, true, 0.0, 0.6), 0.0);
+        assert_eq!(calc_vo_lead_in(true, true, 0.0, 1.0), 0.30);
+        assert_eq!(calc_vo_lead_in(true, true, 0.0, 2.0), 0.60);
     }
 
     #[test]

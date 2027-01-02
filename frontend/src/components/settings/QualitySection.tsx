@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { AnimatePresence, motion } from "motion/react";
 import {
+  AlertTriangle,
   AudioLines,
   Captions,
   Clock,
@@ -19,10 +20,9 @@ import {
   Wand2,
 } from "lucide-react";
 import { api } from "../../lib/api";
+import { diffSynthSettings, type TimingMode } from "../../lib/synthSettings";
 import { useStore } from "../../store";
 import SettingSwitch from "./SettingSwitch";
-
-type TimingMode = "natural" | "strict" | "free";
 
 export default function QualitySection() {
   const { t } = useTranslation();
@@ -41,10 +41,15 @@ export default function QualitySection() {
   const [pauseSqueezeOn, setPauseSqueezeOn] = useState(true);
   const [voLeadIn, setVoLeadIn] = useState(true);
   const [bench, setBench] = useState(false);
+  const [ttsEngine, setTtsEngine] = useState("higgs");
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [markedStaleDone, setMarkedStaleDone] = useState(false);
 
   const autoCastOn = useStore((s) => s.autoCastOn);
   const setAutoCastOn = useStore((s) => s.setAutoCastOn);
+  const activePid = useStore((s) => s.pid);
+  const activeProject = useStore((s) => s.project);
+  const setProject = useStore((s) => s.setProject);
 
   useEffect(() => {
     api.capabilities()
@@ -71,6 +76,7 @@ export default function QualitySection() {
         setSmartRefTrimOn(s.smart_ref_trim !== "0");
         setPauseSqueezeOn(s.pause_squeeze_on !== "0");
         setVoLeadIn(s.vo_lead_in !== "0");
+        setTtsEngine(typeof s.tts_engine === "string" && s.tts_engine.trim() ? s.tts_engine.trim() : "higgs");
         if (s.auto_cast_on !== undefined) {
           setAutoCastOn(s.auto_cast_on !== "0");
         }
@@ -78,9 +84,14 @@ export default function QualitySection() {
       .catch(() => {});
   }, [setAutoCastOn]);
 
+  useEffect(() => {
+    setMarkedStaleDone(false);
+  }, [activePid]);
+
   const toggle = async (key: string, current: boolean, setter: (v: boolean) => void) => {
     const next = !current;
     setter(next);
+    setMarkedStaleDone(false);
     setBusyKey(key);
     try {
       await api.setSelection(key, next ? "1" : "0");
@@ -95,6 +106,7 @@ export default function QualitySection() {
     if (next === timingMode) return;
     const prev = timingMode;
     setTimingMode(next);
+    setMarkedStaleDone(false);
     setBusyKey("timing_mode");
     try {
       await api.setSelection("timing_mode", next);
@@ -115,7 +127,7 @@ export default function QualitySection() {
     timingMode === "natural"
       ? t(
           "qc.timingMode.naturalHint",
-          "Рекомендуется: нативный темп TTS (если движок поддерживает), свободный хвост до следующей реплики и жёсткий потолок atempo 1.25× (1.30× на коротких)."
+          "Рекомендуется: цель — длительность реплики; фраза в пределах допуска (±5%) не меняется, свободный хвост — только запас. Штатное ускорение до 1.25× (1.30× на коротких), замедление не ниже 0.85×; если реплика не влезает до следующей, применяется экстренное ускорение выше лимита (отмечается значком предупреждения), чтобы не сдвигать соседей."
         )
       : timingMode === "strict"
         ? t(
@@ -126,6 +138,43 @@ export default function QualitySection() {
             "qc.timingMode.freeHint",
             "100% чистый выход TTS: без адаптации скорости, без сжатия пауз и без atempo (возможен сдвиг на плотных диалогах)."
           );
+
+  const voicedCount = useMemo(
+    () => (activeProject?.segments ?? []).filter((seg) => !seg.dirty && Boolean(seg.ckpt)).length,
+    [activeProject],
+  );
+  const staleKeys = useMemo(() => {
+    if (!activePid || !activeProject?.meta?.last_synth_settings || voicedCount === 0) return [];
+    return diffSynthSettings(activeProject.meta.last_synth_settings, {
+      tts_engine: ttsEngine,
+      timing_mode: timingMode,
+      emo_ref_on: emoRefOn,
+      emo_ref_clean: emoRefClean,
+      smart_ref_trim: smartRefTrimOn,
+    });
+  }, [activePid, activeProject, voicedCount, ttsEngine, timingMode, emoRefOn, emoRefClean, smartRefTrimOn]);
+
+  const markAllForResynth = async () => {
+    if (!activePid || !activeProject) return;
+    const total = activeProject.segments.length;
+    const ok = window.confirm(
+      t("qc.timingMode.staleCacheConfirm", {
+        count: total,
+        defaultValue: `Пометить все фразы проекта (${total}) для повторной озвучки под текущие настройки? Существующий кэш будет пересоздан при следующем запуске озвучки или экспорта.`,
+      }),
+    );
+    if (!ok) return;
+    setBusyKey("regen_all");
+    try {
+      const updated = await api.patch(activePid, { op: "regen_all" });
+      setProject(updated);
+      setMarkedStaleDone(true);
+    } catch {
+      // ignore — пользователь увидит прежнее состояние
+    } finally {
+      setBusyKey(null);
+    }
+  };
 
   const groupTitle = "text-[11px] uppercase tracking-[0.14em] text-[var(--color-muted)] font-semibold mb-2";
   const groupCard = "rounded-xl border border-white/[0.08] divide-y divide-white/[0.06] bg-white/[0.035] overflow-hidden";
@@ -261,10 +310,42 @@ export default function QualitySection() {
               <span className="opacity-75">
                 {t(
                   "qc.timingMode.engineNote",
-                  "Нативная скорость генерации применяется для Higgs server; для Drama 3 работает политика слота и потолка atempo."
+                  "Нативная скорость генерации применяется для Higgs server; для Drama 3 работает политика слота и потолка atempo. Смена режима, Emo-Ref или умной нарезки не сбрасывает готовый кэш озвучки автоматически."
                 )}
               </span>
             </div>
+            {staleKeys.length > 0 && (
+              <div className="ml-6 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-400/25 bg-amber-400/[0.08] px-3 py-2 text-[11px] text-amber-200/95">
+                <div className="flex items-start gap-2 min-w-0 flex-1">
+                  <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-300" />
+                  <span className="leading-snug">
+                    {t(
+                      "qc.timingMode.staleCacheWarn",
+                      "Часть озвучки в текущем проекте собрана со старыми настройками ({{keys}}). Кэш не сброшен автоматически — при необходимости пересинтезируйте реплики вручную.",
+                      { keys: staleKeys.join(", ") },
+                    )}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  disabled={busyKey === "regen_all"}
+                  onClick={markAllForResynth}
+                  className="shrink-0 rounded-md border border-amber-300/35 bg-amber-300/15 px-2.5 py-1 text-[11px] font-medium text-amber-100 hover:bg-amber-300/25 disabled:opacity-50"
+                >
+                  {busyKey === "regen_all"
+                    ? t("common.loading", "…")
+                    : t("qc.timingMode.staleCacheResynthBtn", "Пометить к пересинтезу")}
+                </button>
+              </div>
+            )}
+            {markedStaleDone && (
+              <div className="ml-6 text-[11px] text-emerald-300/90">
+                {t(
+                  "qc.timingMode.staleCacheDone",
+                  "Все фразы помечены к пересинтезу — запустите озвучку или экспорт, чтобы применить новые настройки.",
+                )}
+              </div>
+            )}
           </div>
           <SettingSwitch
             icon={Mic2}

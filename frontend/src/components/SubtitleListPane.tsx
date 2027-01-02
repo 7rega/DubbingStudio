@@ -312,6 +312,16 @@ const SubtitleCard = memo(function SubtitleCard({
   };
 
   const qcAsrWarn = typeof seg.extra?.qc_asr_warn === "string" && seg.extra.qc_asr_warn.trim() ? seg.extra.qc_asr_warn.trim() : null;
+  const fitEmergencyWarn =
+    typeof seg.extra?.fit_emergency === "string" && seg.extra.fit_emergency.trim()
+      ? seg.extra.fit_emergency.trim()
+      : null;
+  const fitEmergencyTooltip = fitEmergencyWarn
+    ? t("qc.fitEmergencyTip", {
+        reason: fitEmergencyWarn,
+        defaultValue: `${fitEmergencyWarn} — рекомендуется сократить текст`,
+      })
+    : undefined;
   const qcAsrTooltip = qcAsrWarn
     ? formatQcAsrTooltip(
         t("qc.asrWarnTip", {
@@ -436,6 +446,11 @@ const SubtitleCard = memo(function SubtitleCard({
           {!seg.dirty && Boolean(seg.ckpt) && (
             <span title="Озвучено" className="inline-flex items-center">
               <Check size={12} className="text-emerald-400 shrink-0 mx-0.5" strokeWidth={2.5} />
+            </span>
+          )}
+          {fitEmergencyWarn && (
+            <span title={fitEmergencyTooltip} className="inline-flex items-center">
+              <Clock size={11} className="text-orange-400 shrink-0 mx-0.5" strokeWidth={2.3} />
             </span>
           )}
           {seg.dirty && (
@@ -614,6 +629,7 @@ interface SubtitleTableRowProps {
   onPatchText: (segId: string, val: string) => void;
   onPersistText: (segId: string, val: string) => void;
   onActorPicker: (segId: string, rect: DOMRect) => void;
+  t: TFunction;
 }
 
 const SubtitleTableRow = memo(function SubtitleTableRow({
@@ -629,6 +645,7 @@ const SubtitleTableRow = memo(function SubtitleTableRow({
   onPatchText,
   onPersistText,
   onActorPicker,
+  t,
 }: SubtitleTableRowProps) {
   const actorName = seg.speaker && seg.speaker !== "0" ? seg.speaker : "";
   const initialVal = seg.tgt_text ?? seg.src_text ?? "";
@@ -706,6 +723,17 @@ const SubtitleTableRow = memo(function SubtitleTableRow({
           title={formatQcAsrTooltip(`ASR QC: ${seg.extra.qc_asr_warn.trim()}`, seg.extra?.qc_asr_detail)}
         >
           <AlertTriangle size={11} strokeWidth={2.2} />
+        </span>
+      )}
+      {typeof seg.extra?.fit_emergency === "string" && seg.extra.fit_emergency.trim() && (
+        <span
+          className="inline-flex items-center shrink-0 text-orange-400"
+          title={t("qc.fitEmergencyTip", {
+            reason: seg.extra.fit_emergency.trim(),
+            defaultValue: `${seg.extra.fit_emergency.trim()} — рекомендуется сократить текст`,
+          })}
+        >
+          <Clock size={11} strokeWidth={2.3} />
         </span>
       )}
       <span className="mono text-[9.5px] shrink-0 opacity-60 w-11 tabnum">{fmtT(seg.start)}</span>
@@ -1148,6 +1176,7 @@ export const SubtitleListPane = memo(function SubtitleListPane({
                       onPatchText={onPatchText}
                       onPersistText={onPersistText}
                       onActorPicker={onActorPicker}
+                      t={t}
                     />
                   </div>
                 );

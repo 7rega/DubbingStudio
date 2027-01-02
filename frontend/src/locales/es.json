@@ -833,11 +833,12 @@
       "strict": "Sincronía estricta",
       "free": "Sin acelerar",
       "recommended": "rec.",
-      "naturalHint": "Recomendado: objetivo la duración de la propia frase; dentro de la tolerancia (±5%) no se toca y la pausa final es solo margen. Aceleración hasta 1.25× (1.30× en cortas), ralentización hasta 0.85×.",
+      "naturalHint": "Recomendado: objetivo la duración de la propia frase; dentro de la tolerancia (±5%) no se toca y la pausa final es solo margen. Aceleración estándar hasta 1.25× (1.30× en cortas), ralentización hasta 0.85×; si no cabe antes de la siguiente frase, se aplica aceleración de emergencia sobre el límite (con icono de aviso) para no desplazar a las vecinas.",
       "strictHint": "Límites exactos del subtítulo: permite acelerar hasta 4.0× para clavar el tiempo (las frases densas pueden sonar rápidas).",
       "freeHint": "Salida 100% pura de TTS: sin adaptación de velocidad, sin compresión de pausas ni atempo (puede desplazarse en diálogos densos).",
-      "engineNote": "La velocidad nativa TTS aplica en Higgs server; en Drama 3 solo aplican el margen y el límite atempo."
+      "engineNote": "La velocidad nativa TTS aplica en Higgs server; en Drama 3 solo aplican el margen y el límite atempo. Cambiar modo, Emo-Ref o recorte inteligente no borra la caché de audio automáticamente."
     },
+    "fitEmergencyTip": "{{reason}} — se recomienda acortar el texto",
     "emoRefTitle": "Referencia emocional de la escena (Emo-Ref)",
     "emoRefDesc": "copia la entonación, emoción y estilo de la escena original",
     "emoRefCleanTitle": "Emo-Ref inteligente (Smart Word-Trim)",

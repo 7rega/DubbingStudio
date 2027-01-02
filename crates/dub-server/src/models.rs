@@ -357,6 +357,44 @@ pub fn emo_ref_composite_enabled(mroot: &Path) -> bool {
     bool_selection_with_default(mroot, "emo_ref_composite", false)
 }
 
+/// Включён ли эмоциональный референс сцены (Emo-Ref; дефолт true / "1"; выкл "0").
+pub fn emo_ref_enabled(mroot: &Path) -> bool {
+    bool_selection_default_true(mroot, "emo_ref_on")
+}
+
+/// Включён ли умный Emo-Ref (Smart Word-Trim; дефолт false / "0"; вкл "1").
+pub fn emo_ref_clean_enabled(mroot: &Path) -> bool {
+    bool_selection_with_default(mroot, "emo_ref_clean", false)
+}
+
+/// Включено ли сжатие пауз речи перед ускорением (дефолт true / "1"; выкл "0").
+pub fn pause_squeeze_enabled(mroot: &Path) -> bool {
+    bool_selection_default_true(mroot, "pause_squeeze_on")
+}
+
+/// Включён ли multi-take отбор (3 дубля; дефолт false / "0"; вкл "1").
+pub fn multitake_enabled(mroot: &Path) -> bool {
+    bool_selection_with_default(mroot, "multitake", false)
+}
+
+/// Включён ли UN Voice-Over Lead-in («Золотая секунда»; дефолт true / "1"; выкл "0").
+pub fn vo_lead_in_enabled(mroot: &Path) -> bool {
+    bool_selection_default_true(mroot, "vo_lead_in")
+}
+
+/// Снимок настроек, влияющих на содержимое сырого `seg_{sid}.wav` (без `pause_squeeze_on`,
+/// который пересчитывается поверх кэша при укладке). Пишется в `project.meta.extra["last_synth_settings"]`
+/// и используется UI для предупреждения об устаревшем кэше без автоматического пересинтеза.
+pub fn synth_settings_snapshot(mroot: &Path, tts_engine: &str) -> Value {
+    serde_json::json!({
+        "tts_engine": tts_engine,
+        "timing_mode": timing_mode(mroot).as_str(),
+        "emo_ref_on": emo_ref_enabled(mroot),
+        "emo_ref_clean": emo_ref_clean_enabled(mroot),
+        "smart_ref_trim": smart_ref_trim_enabled(mroot),
+    })
+}
+
 /// Лимит токенов Higgs Audio v3 TTS.
 pub fn higgs_max_tokens(mroot: &Path) -> Option<u32> {
     let sel = load_selection(mroot);

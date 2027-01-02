@@ -296,10 +296,14 @@ pub fn find_nearest_zero_crossing(samples: &[f32], center: usize, max_search: us
     if samples.is_empty() || center >= samples.len() {
         return center;
     }
+    if samples[center].abs() <= 1e-6 {
+        return center;
+    }
     let start = center.saturating_sub(max_search);
     let end = (center + max_search).min(samples.len() - 1);
     let mut best_idx = center;
     let mut min_val = samples[center].abs();
+    let mut found_crossing = false;
 
     for i in start..end {
         let s0 = samples[i];
@@ -308,9 +312,10 @@ pub fn find_nearest_zero_crossing(samples: &[f32], center: usize, max_search: us
             let abs_i = s0.abs();
             let abs_i1 = s1.abs();
             let (idx, val) = if abs_i <= abs_i1 { (i, abs_i) } else { (i + 1, abs_i1) };
-            if val < min_val || best_idx == center {
+            if !found_crossing || val < min_val {
                 min_val = val;
                 best_idx = idx;
+                found_crossing = true;
             }
         }
     }
@@ -441,22 +446,20 @@ pub fn squeeze_internal_pauses_to_target(
         }
     }
 
-    // Шаг C: пропорциональное сжатие средних пауз (120–300мс) до пола 70мс, только если дефицит остался.
+    // Шаг C: пропорциональное сжатие ВСЕХ пауз >= 120мс до пола 70мс, только если дефицит остался
+    // (включая длинные > 300мс, уже поджатые до 130мс на шаге B — иначе длинная пауза оставалась бы длиннее средней).
     if deficit > 0 {
         let med_room: usize = pauses
             .iter()
             .enumerate()
-            .filter(|(_, (s, e))| {
-                let len = e.saturating_sub(*s);
-                len >= med_min && len <= long_min
-            })
+            .filter(|(_, (s, e))| e.saturating_sub(*s) >= med_min)
             .map(|(idx, (s, e))| e.saturating_sub(*s).saturating_sub(med_floor).saturating_sub(cut_amounts[idx]))
             .sum();
         if med_room > 0 {
             let take_frac = (deficit as f64 / med_room as f64).min(1.0);
             for (idx, (s, e)) in pauses.iter().enumerate() {
                 let len = e.saturating_sub(*s);
-                if len >= med_min && len <= long_min {
+                if len >= med_min {
                     let room = len.saturating_sub(med_floor).saturating_sub(cut_amounts[idx]);
                     let cut = ((room as f64 * take_frac).round() as usize).min(room).min(deficit);
                     cut_amounts[idx] += cut;
@@ -1162,8 +1165,13 @@ pub fn find_smart_ref_bounds_with_min(
         if scan_frames[f] < silence_thresh {
             cur_silence += 1;
             if cur_silence >= min_pause_frames {
-                // Найдена пауза! f - левый край паузы (где завершилось слово)
-                best_pause_end_frame = Some(f);
+                // Найдена пауза — продолжаем идти влево до её реального начала (конца последнего слова),
+                // чтобы не оставлять лишний хвост тишины при длинной паузе.
+                let mut left_edge = f;
+                while left_edge > frame_min && scan_frames[left_edge - 1] < silence_thresh {
+                    left_edge -= 1;
+                }
+                best_pause_end_frame = Some(left_edge);
                 break;
             }
         } else {
@@ -1228,25 +1236,14 @@ pub fn write_pcm16_mono_wav(dst: &Path, samples: &[f32], sample_rate: u32) -> Re
     writer.finalize().map_err(|e| format!("finalize wav {}: {e}", dst.display()))
 }
 
-/// Умная нарезка аудио-референса по естественным паузам речи с целевой частотой `target_sr`.
+/// Умная нарезка аудио-референса по естественным паузам речи с целевой частотой `target_sr` и явным нижним порогом `min_dur`.
 /// 1. Считывает аудио (начиная со start_offset) в mono `target_sr`.
 /// 2. Отсекает тишину/шум в начале до момента вступления речи (T_start).
-/// 3. Сканирует НАЗАД от максимального потолка (target_cap) в сторону минимума (2.8с),
+/// 3. Сканирует НАЗАД от максимального потолка (target_cap) в сторону минимума (`min_dur`),
 ///    находя естественную паузу между словами (тихий участок >= 120мс).
 /// 4. Накладывает микро fade-in (15мс) и fade-out (30мс) для исключения щелчков.
 /// 5. Записывает чистый mono `target_sr` PCM16 WAV в dst.
 /// Возвращает (abs_start, abs_end).
-pub fn trim_smart_ref_sr(
-    src: &Path,
-    dst: &Path,
-    start_offset: f64,
-    target_cap: f64,
-    target_sr: u32,
-) -> Result<(f64, f64), String> {
-    trim_smart_ref_sr_with_min(src, dst, start_offset, target_cap, 2.8, target_sr)
-}
-
-/// Умная нарезка аудио-референса по паузам с явным нижним порогом `min_dur`.
 pub fn trim_smart_ref_sr_with_min(
     src: &Path,
     dst: &Path,
@@ -1817,6 +1814,77 @@ mod pause_squeeze_tests {
         let silence = vec![0.0f32; 1000];
         let res = squeeze_internal_pauses_to_target(&silence, 1000, 0.5);
         assert_eq!(res.len(), 1000);
+    }
+
+    #[test]
+    fn squeeze_step_c_also_shrinks_long_pauses_below_130ms_when_deficit_remains() {
+        let sr = 1000u32;
+        // word(100) + long pause(500) + word(100) + med pause(250) + word(100) = 1050ms.
+        // With 20ms speech hangover per word, internal pauses are 480ms and 230ms.
+        // Step B alone trims 480 -> 130 (leaving 700ms total); Step C must further shrink
+        // BOTH pauses toward 70ms (total floor = 340 + 140 = 480ms), proving the long pause
+        // is not stuck at 130ms (which would leave ~540ms total).
+        let mut samples = Vec::new();
+        samples.extend(vec![0.5f32; 100]);
+        samples.extend(vec![0.0f32; 500]);
+        samples.extend(vec![0.5f32; 100]);
+        samples.extend(vec![0.0f32; 250]);
+        samples.extend(vec![0.5f32; 100]);
+        let squeezed = squeeze_internal_pauses_to_target(&samples, sr, 0.44);
+        assert!(squeezed.len() <= 490, "long pause should shrink below 130ms on Step C, got {}", squeezed.len());
+        assert!(squeezed.len() >= 440, "squeezed too aggressively: {}", squeezed.len());
+    }
+
+    #[test]
+    fn find_nearest_zero_crossing_keeps_exact_zero_center() {
+        let samples = vec![-0.5f32, -0.2, 0.0, 0.3, -0.1, 0.4];
+        assert_eq!(find_nearest_zero_crossing(&samples, 2, 3), 2);
+    }
+
+    #[test]
+    fn find_smart_ref_bounds_with_min_trims_to_left_edge_of_long_pause() {
+        let sr = 16_000u32;
+        let mut samples = Vec::new();
+        // 0.5s leading silence (so silence > 15% of scan window for accurate noise_floor)
+        samples.extend(vec![0.001f32; (0.5 * sr as f64) as usize]);
+        // 4.0s speech (0.5..4.5)
+        for i in 0..(4.0 * sr as f64) as usize {
+            let t = i as f32 / sr as f32;
+            samples.push(0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin());
+        }
+        // 1.0s pause (4.5..5.5)
+        samples.extend(vec![0.001f32; sr as usize]);
+        // 2.0s speech (5.5..7.5)
+        for i in 0..(2.0 * sr as f64) as usize {
+            let t = i as f32 / sr as f32;
+            samples.push(0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin());
+        }
+        let (t_start, t_end) = find_smart_ref_bounds_with_min(&samples, sr, 4.9, 2.8);
+        assert!(t_start >= 0.42 && t_start <= 0.52, "t_start={t_start} should be near 0.46s");
+        // Should land near left edge of pause (~4.54s), not near right edge (~5.30s)
+        assert!(t_end >= 4.48 && t_end <= 4.65, "t_end={t_end} should trim to left edge of 1.0s pause");
+    }
+
+    #[test]
+    fn find_smart_ref_bounds_with_min_respects_high_min_dur() {
+        let sr = 16_000u32;
+        let mut samples = Vec::new();
+        // 1.2s leading silence + 3.0s speech + 0.8s pause + 6.0s speech + 1.0s trailing silence = 12.0s
+        // Total silence = 25% > 15%, so noise_floor stays accurately low.
+        samples.extend(vec![0.001f32; (1.2 * sr as f64) as usize]);
+        for i in 0..(3.0 * sr as f64) as usize {
+            let t = i as f32 / sr as f32;
+            samples.push(0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin());
+        }
+        samples.extend(vec![0.001f32; (0.8 * sr as f64) as usize]);
+        for i in 0..(6.0 * sr as f64) as usize {
+            let t = i as f32 / sr as f32;
+            samples.push(0.3 * (2.0 * std::f32::consts::PI * 220.0 * t).sin());
+        }
+        samples.extend(vec![0.001f32; sr as usize]);
+        let (t_start, t_end) = find_smart_ref_bounds_with_min(&samples, sr, 12.0, 8.4);
+        assert!(t_start >= 1.12 && t_start <= 1.22, "t_start={t_start} should be near 1.16s");
+        assert!(t_end >= 10.9, "with min_dur=8.4, pause at 4.2s must not truncate ref (got {t_end})");
     }
 
     #[test]

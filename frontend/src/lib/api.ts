@@ -70,7 +70,17 @@ export type Title = {
 };
 export type VoiceAssignment = { kind: "clone" } | { kind: "pack"; voice: string };
 export type Project = {
-  meta: { video: string; duration: number; width: number; height: number; fps: number; src_codec: string; src_lang?: string; detected_src_lang?: string };
+  meta: {
+    video: string; duration: number; width: number; height: number; fps: number; src_codec: string;
+    src_lang?: string; detected_src_lang?: string;
+    last_synth_settings?: {
+      tts_engine?: string;
+      timing_mode?: string;
+      emo_ref_on?: boolean;
+      emo_ref_clean?: boolean;
+      smart_ref_trim?: boolean;
+    };
+  };
   mode: string; tgt_lang: string;
   audio: {
     keep_music: boolean; voice: { mode: string; name?: string | null; by_speaker?: Record<string, VoiceAssignment> }; rewrite?: string | null; gain_db?: number; voice_gain_db?: number; music_gain_db?: number; voiceover_gain_db?: number; voiceover_duck?: string; dub_mix_mode?: string; translate_style?: string; keep_original_track?: boolean; container?: string; mix_dirty?: boolean; voice_prompt?: string;
